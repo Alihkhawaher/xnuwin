@@ -121,6 +121,7 @@ static void line_done(pty_shared *s) {
 static void flush_in(pty_shared *s) { s->in_r = s->in_w; s->line_r = s->line_w; s->can_len = 0; s->lnext = 0; }
 
 extern int sig_kill(int32_t pid, int sig);
+extern int sig_takes(swapblk *b, int sig);
 
 // ttyinput: one byte typed (the master wrote it). Returns a signal to send, or 0.
 static int input_byte(pty_shared *s, uint8_t c) {
@@ -230,6 +231,15 @@ int64_t pty_read(fdent *e, uint8_t *buf, size_t n, int *err) {
     if (!s) { *err = 5; return -1; }                             // EIO
     if (!n) return 0;
     for (;;) {
+        // a background job of this terminal may not read it: SIGTTIN stops it until fg. (Not a group no shell looks
+        // after, nor one that ignores the signal: XNU fails those with EIO, here they read as before)
+        int32_t fg = s->fg_pgrp, one; int orphaned;
+        if (e->kind == FD_PTS && fg && fg != xnuwin_pgid && fg != xnuwin_pid && s->index == get_ctty() &&
+            sig_takes(blk(), 21) && procs_members(xnuwin_pgid, &one, 1, &orphaned) && !orphaned) {
+            sig_kill(0, 21);
+            if (sig_wait(blk(), 0, NULL, 0) == -2) { *err = D_EINTR; return -1; }   // (a stop is waited out in there)
+            continue;
+        }
         lock(s);
         size_t got = 0;
         if (e->kind == FD_PTM) {

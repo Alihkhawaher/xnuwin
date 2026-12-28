@@ -1788,6 +1788,13 @@ static int con_canon_byte(uint8_t c, int *eof) {
         sig_raise(c == t->cc[T_VQUIT] ? 3 : D_SIGINT);
         return 0;
     }
+    if ((t->lflag & T_ISIG) && c == t->cc[T_VSUSP]) {      // (seen here only while a program reads the console)
+        extern int sig_kill(int32_t pid, int sig);
+        con_echo_char(c);
+        if (!(t->lflag & T_NOFLSH)) con_line_len = 0;
+        sig_kill(0, 18);                                   // SIGTSTP
+        return 0;
+    }
 add:
     if (con_line_len < sizeof con_line - 1 || c == '\n') {
         con_line[con_line_len++] = c;
@@ -3163,7 +3170,11 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 79: if (a1 > 0 && a2) ((uint32_t *)a2)[0] = GID; *val = 1; return 1;   // getgroups
     // process groups: this process's own is kept (and passed on by fork and execve); others' are not known
     case 81: *val = xnuwin_pgid; return 1;                 // getpgrp
-    case 151: case 310: *val = (!a1 || (int32_t)a1 == xnuwin_pid) ? xnuwin_pgid : (int32_t)a1; return 1;   // getpgid, getsid
+    case 151: case 310: {                                  // getpgid, getsid
+        int32_t of = a1 ? (int32_t)a1 : xnuwin_pid, v = n == 151 && of == xnuwin_pid ? xnuwin_pgid : procs_of(of, n == 310);
+        if (v) *val = v; else if (of == xnuwin_pid) *val = xnuwin_pgid; else *err = 3;   // ESRCH
+        return 1;
+    }
     case 82:                                               // setpgid(pid, pgid)
         if (!a1 || (int32_t)a1 == xnuwin_pid) { xnuwin_pgid = a2 ? (int32_t)a2 : xnuwin_pid; procs_group(1, (uint32_t)xnuwin_pgid); }
         return 1;

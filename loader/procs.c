@@ -32,6 +32,27 @@ void procs_group(int what, uint32_t v) {               // what changed: see OP_P
     server_call(blk(), OP_PROC_GROUP, a, 2, NULL, 0, o, NULL, NULL);
 }
 
+int procs_members(int32_t pgid, int32_t *pids, int max, int *orphaned) {
+    uint32_t n; int k = 0;
+    xw_proc *l = plist(0, &n);
+    *orphaned = 1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (l[i].pgid != (uint32_t)pgid) continue;
+        if (k < max) pids[k++] = (int32_t)l[i].pid;
+        for (uint32_t j = 0; j < n; j++)
+            if (l[j].pid == l[i].ppid && l[j].pgid != l[i].pgid && l[j].sid == l[i].sid) *orphaned = 0;
+    }
+    free(l);
+    return k;
+}
+int32_t procs_of(int32_t pid, int session) {
+    uint32_t n;
+    xw_proc *l = plist((uint32_t)pid, &n);
+    int32_t v = n ? (int32_t)(session ? l->sid : l->pgid) : 0;
+    free(l);
+    return v;
+}
+
 // ---- struct kinfo_proc (x86_64, 648 bytes): extern_proc, then eproc at 296 ----
 enum { KINFO = 648 };
 static void put32(uint8_t *u, int off, uint32_t v) { memcpy(u + off, &v, 4); }
@@ -42,7 +63,7 @@ static void fill_kinfo(const xw_proc *p, uint8_t *u) {
     memset(u, 0, KINFO);
     put64(u, 0, us / 1000000); put32(u, 8, (uint32_t)(us % 1000000));      // p_starttime
     put32(u, 32, 0x4 | 0x4000 | (p->tdev ? 0x2 : 0));                      // p_flag: P_LP64, P_EXEC, P_CONTROLT
-    u[36] = 2;                                                             // p_stat: SRUN (XNU says so of every live one)
+    u[36] = sig_job_stopped((int32_t)p->pid) ? 4 : 2;                      // p_stat: SSTOP, or SRUN (XNU says so of every other live one)
     put32(u, 40, p->pid);
     memcpy(u + 243, p->comm, strnlen(p->comm, 16));                        // p_comm[17]
     uint8_t *e = u + 296;
@@ -114,7 +135,7 @@ int procs_sysctl(const int *mib, unsigned n, void *old, size_t *oldlenp, int *r)
 // ---- proc_info ----
 static void fill_bsdinfo(const xw_proc *p, uint8_t *u) {                   // struct proc_bsdinfo, 136 bytes
     uint64_t us = p->start > FILETIME_1970 ? (p->start - FILETIME_1970) / 10 : 0;
-    uint32_t w[12] = { 0x10 | (p->sid == p->pid ? 0x20 : 0) | (p->tdev ? 0xC0 : 0), 2, 0,   // LP64, SLEADER, CTTY | CONTROLT; SRUN
+    uint32_t w[12] = { 0x10 | (p->sid == p->pid ? 0x20 : 0) | (p->tdev ? 0xC0 : 0), sig_job_stopped((int32_t)p->pid) ? 4 : 2, 0,   // LP64, SLEADER, CTTY | CONTROLT; SSTOP, SRUN
                        p->pid, p->ppid, p->uid, p->uid ? 20 : 0, p->ruid, p->ruid ? 20 : 0, p->uid, p->uid ? 20 : 0, 0 };
     memset(u, 0, 136);
     memcpy(u, w, sizeof w);

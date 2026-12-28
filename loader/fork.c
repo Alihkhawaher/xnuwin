@@ -264,17 +264,26 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
 }
 
 // ---- wait4 --------------------------------------------------------------------------------
-// options: WNOHANG (1); WUNTRACED/WCONTINUED are accepted (no job ever stops)
+// options: WNOHANG (1), WUNTRACED (2), WCONTINUED (0x10)
 int64_t xnuwin_wait4(swapblk *b, int64_t pid, int32_t *status, int options, void *rusage, int *err) {
     if (rusage) memset(rusage, 0, 144);
     for (;;) {
-        HANDLE hs[63]; int idx[63], n = 0;
+        HANDLE hs[63]; int idx[63], n = 0, jobs = options & (2 | 0x10);
         AcquireSRWLockShared(&child_lock);
+        for (int i = 0; jobs && i < nchildren; i++) {     // a child that stopped, or went on
+            DWORD cpid = children[i].pid;
+            int st = (pid <= 0 || cpid == (DWORD)pid) && WaitForSingleObject(children[i].h, 0) == WAIT_TIMEOUT ? sig_job_news((int32_t)cpid, options) : 0;
+            if (!st) continue;
+            ReleaseSRWLockShared(&child_lock);
+            if (status) *status = st;
+            return cpid;
+        }
         for (int i = 0; i < nchildren && n < 63; i++)
             if (pid <= 0 || children[i].pid == (DWORD)pid) { hs[n] = children[i].h; idx[n] = i; n++; }
         ReleaseSRWLockShared(&child_lock);
         if (!n) { *err = 10; return -1; }         // ECHILD
-        int r = (options & 1) ? (int)WaitForMultipleObjects((DWORD)n, hs, FALSE, 0) : sig_wait(b, n, hs, INFINITE);
+        int r = (options & 1) ? (int)WaitForMultipleObjects((DWORD)n, hs, FALSE, 0) : sig_wait(b, n, hs, jobs ? 50 : INFINITE);
+        if (jobs && !(options & 1) && r == -1) continue;  // look at the jobs again: no handle tells of a stop
         if (options & 1) { if (r == WAIT_TIMEOUT) return 0; if (r >= n) { *err = D_EINTR; return -1; } }
         else if (r < 0) { *err = D_EINTR; return -1; }   // a signal (SA_RESTART starts it over)
         AcquireSRWLockExclusive(&child_lock);

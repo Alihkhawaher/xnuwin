@@ -113,6 +113,9 @@ void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packe
 // procs.c: other processes (ps, top)
 int procs_sysctl(const int *mib, unsigned n, void *old, size_t *oldlenp, int *r);   // 1: handled
 int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);   // 1: handled
+int procs_members(int32_t pgid, int32_t *pids, int max, int *orphaned);   // the group's processes: how many; orphaned:
+                                         // no parent in the session outside the group (no shell would let it go on)
+int32_t procs_of(int32_t pid, int session);   // that process's group (or session); 0: not known
 void procs_group(int what, uint32_t v);   // this process changed its group, session or terminal (OP_PROC_GROUP)
 
 // shreg.c: the shared region (dyld's shared cache)

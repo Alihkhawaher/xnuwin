@@ -9,7 +9,7 @@
 
 enum {
     OP_HELLO = 1,          // a[0] = thread port name made by OP_THREAD_PORT_NEW, or 0; a[1] macOS pid;
-                           //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens)
+                           //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens); a[3] = the thread's Windows id
                            //   -> o[0] task port, o[1] host port, o[2] thread port
     OP_PORT_ALLOCATE,      // a[0] = right                     -> o[0] name
     OP_PORT_DEALLOCATE,    // a[0] = name

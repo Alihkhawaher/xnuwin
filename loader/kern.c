@@ -1973,6 +1973,7 @@ sysret darwin_syscall(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
     if (strace) strace_line(cls, n, a1, a2, a3, a4, r);
     if (trace_h) trace_record(b, cls, n, a1, a2, tr_t0, tr_now_us() - tr_t0, r);
     b->sys_num = 0;
+    if (sig_stopped) sig_park();
     if (sig_deliverable(b)) {          // a signal for this thread: into its handler instead (no return then)
         int64_t args[6] = { a1, a2, a3, a4, a5, a6 };
         sig_at_exit(b, (uint32_t)num, args, r.val, (int)r.err);

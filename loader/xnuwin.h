@@ -248,6 +248,10 @@ void sig_init(void);                   // this process's signal mailbox and cons
 void sig_thread_attach(swapblk *b);
 void sig_thread_detach(swapblk *b);
 void sig_raise(int sig);               // a signal for this process, from any thread
+extern volatile LONG sig_stopped;      // the process is stopped (Ctrl-Z, SIGSTOP): each thread waits in sig_park
+void sig_park(void);                   // until SIGCONT, if it is; the threads come here from the gate's exit and from waits
+int sig_job_news(int32_t pid, int options);   // wait4: the status of a child that stopped or went on, not told yet; else 0
+int sig_job_stopped(int32_t pid);      // is that process stopped (ps)
 int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t *val, int *err);
 // at the end of every syscall: deliver a pending signal (does not return if it does)
 void sig_at_exit(swapblk *b, uint32_t num, const int64_t a[6], int64_t val, int err);

@@ -198,6 +198,16 @@ static int host_measure(int id, int flavor, int32_t *out, uint32_t *cnt) {
 }
 
 // thread_info: 0, or a Mach error
+static int job_stopped(DWORD mac_pid) {                // Ctrl-Z, SIGSTOP: the 4th word of its signal mailbox (loader/signal.c)
+    char n[64];
+    snprintf(n, sizeof n, "Local\\xnuwin-sig-%ld", (long)mac_pid);
+    HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, n);
+    const volatile LONG *b = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 16) : NULL;
+    int s = b && b[3];
+    if (b) UnmapViewOfFile((void *)b);
+    if (m) CloseHandle(m);
+    return s;
+}
 static int thread_measure(port *p, int flavor, int32_t *out, uint32_t *cnt) {
     if (flavor != 3 && flavor != 10) return KERN_INVALID_ARGUMENT;
     if (!p->tid || !p->ko_task || p->ko_task->dead) return KERN_TERMINATED;
@@ -209,7 +219,7 @@ static int thread_measure(port *p, int flavor, int32_t *out, uint32_t *cnt) {
         out[4] = (int32_t)wp_share(w->user + w->kernel, w->created, 1000);
         out[5] = 1;                    // POLICY_TIMESHARE
         int waits = w->state == 5 || w->state == 6;
-        out[6] = !waits ? 1 : w->reason == 5 || w->reason == 12 ? 2 : 3;   // running (or ready), stopped (Suspended), waiting
+        out[6] = job_stopped(MACPID(p->ko_task)) ? 2 : !waits ? 1 : w->reason == 5 || w->reason == 12 ? 2 : 3;   // running (or ready), stopped (Suspended), waiting
         out[8] = out[6] == 2;
         out[9] = out[6] == 3 ? (int32_t)wp_wait_seconds(w) : 0;
         *cnt = 10;
