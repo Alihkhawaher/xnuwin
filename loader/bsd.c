@@ -619,6 +619,7 @@ static int path_present(const char *wp);
 // would show without it (a folder 755; a program or script 755; any other file 644): its second u32, with bit 31 set.
 #define FLAGS_MARK FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 #define MODE_SET 0x80000000u
+#define MODE_FIFO 0x40000000u          // in the same u32: an empty file that stands for a FIFO (mkfifo)
 typedef struct { uint32_t flags, mode; } ntfs_meta;
 static WCHAR *meta_stream(const WCHAR *w) {
     size_t l = wcslen(w);
@@ -731,7 +732,7 @@ static int ntfs_flags_set(const char *wp, uint32_t f) {    // 0 or a Windows err
 }
 static int ntfs_mode_set(const char *wp, uint32_t mode) {
     ntfs_meta m = ntfs_meta_of(wp);
-    uint32_t v = MODE_SET | (mode & 07777);
+    uint32_t v = MODE_SET | (m.mode & MODE_FIFO) | (mode & 07777);
     if (m.mode == v) return 0;
     m.mode = v;
     return ntfs_meta_set(wp, m);
@@ -875,7 +876,7 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     if (kind == FD_SOCKET) { st->st_mode = 0140000 | 0666; return; }   // S_IFSOCK
     int dir = fi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
     ntfs_meta meta = wp && (fi->dwFileAttributes & FLAGS_MARK) ? ntfs_meta_get(wp) : (ntfs_meta){ 0, 0 };
-    if (meta.mode & MODE_SET) st->st_mode = (uint16_t)((dir ? S_IFDIR : S_IFREG) | (meta.mode & 07777));
+    if (meta.mode & MODE_SET) st->st_mode = (uint16_t)((dir ? S_IFDIR : meta.mode & MODE_FIFO ? S_IFIFO : S_IFREG) | (meta.mode & 07777));
     else st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
     if ((fi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) && !dir) st->st_mode &= ~0222;
     extern uint32_t vfs_data_dev(void);                // inside the root: the Data volume's device (vfs.c)
@@ -1098,6 +1099,97 @@ static int posix_rename(const WCHAR *from, const WCHAR *to, int replace) {
 }
 
 // ---- open ---------------------------------------------------------------------------------
+// ---- pipes and FIFOs ----
+// FD_PIPE: h is one end of a Windows pipe; a FIFO's (server/fifo.c) also has its number, in dir_pos, and the server
+// says whether the other end is open: its handles keep Windows from noticing. O_NONBLOCK is kept here. Such a read
+// looks before it reads, and so does a FIFO's; the write end is made one that never waits (PIPE_NOWAIT: a write goes
+// in whole or not at all), which, as O_NONBLOCK, holds for all who share it.
+static int fifo_peer(const fdent *e, int side, uint64_t seen) {
+    uint64_t a[3] = { e->dir_pos, (uint64_t)side, seen }, o[4];
+    return server_call(blk(), OP_FIFO_PEER, a, 3, NULL, 0, o, NULL, NULL) != 0;
+}
+static int fifo_no_writer(const fdent *e) { return e->dir_pos && (e->flags & O_ACCMODE) != 2 && !fifo_peer(e, 1, ~0ull); }
+#define PIPE_STEP(k) ((k) < 50 ? 1 : 10)               // ms between looks: soon at first, then as select
+static int64_t pipe_read(fdent *e, uint8_t *buf, DWORD n, int *err) {
+    swapblk *b = blk();
+    DWORD got = 0, avail = 0;
+    if ((e->flags & O_NONBLOCK) || e->dir_pos) {
+        for (int k = 0;; k++) {
+            if (!n) return 0;
+            if (!PeekNamedPipe(e->h, NULL, 0, NULL, &avail, NULL)) {
+                DWORD le = GetLastError();
+                if (le == ERROR_BROKEN_PIPE) return 0;
+                if (le == ERROR_ACCESS_DENIED) { *err = D_EBADF; return -1; }   // the write end
+                break;                                 // not a pipe that can be looked at: just read
+            }
+            if (avail) { if (n > avail) n = avail; break; }
+            // (looked at again after the last writer: it may have written and closed since)
+            if (fifo_no_writer(e)) { if (PeekNamedPipe(e->h, NULL, 0, NULL, &avail, NULL) && avail) continue; return 0; }
+            if (e->flags & O_NONBLOCK) { *err = 35; return -1; }   // EAGAIN
+            if (sig_wait(b, 0, NULL, PIPE_STEP(k)) == -2) { *err = D_EINTR; return -1; }
+        }
+    }
+    BOOL ok;
+    if (sig_read(b, e->h, buf, n, &got, &ok)) { *err = D_EINTR; return -1; }
+    if (ok) return got;
+    DWORD le = GetLastError();
+    if (le == ERROR_BROKEN_PIPE || le == ERROR_HANDLE_EOF) return 0;
+    *err = errno_from_win(le);
+    return -1;
+}
+static int64_t pipe_write(fdent *e, const uint8_t *buf, DWORD n, int *err) {
+    DWORD done = 0, put, mode = PIPE_NOWAIT;
+    if ((e->flags & O_NONBLOCK) && !e->dir_pos) SetNamedPipeHandleState(e->h, &mode, NULL, NULL);
+    for (int k = 0;;) {
+        if (e->dir_pos && (e->flags & O_ACCMODE) != 2 && !fifo_peer(e, 0, ~0ull)) goto broken;
+        // the largest part that fits; up to 512 bytes (PIPE_BUF) stay together
+        for (DWORD part = n - done;; part = part > 65536 ? 65536 : part / 2 > 512 ? part / 2 : 512) {
+            put = 0;
+            if (e->dir_pos && (e->flags & O_ACCMODE) == 2) {   // a FIFO opened for both: the server has its write end
+                uint64_t a[1] = { e->dir_pos }, o[4] = { 0 };
+                if (part > 65536) continue;
+                if (server_call(blk(), OP_FIFO_WRITE, a, 1, buf + done, part, o, NULL, NULL)) { *err = 5; return -1; }
+                put = (DWORD)o[0];
+            } else if (!WriteFile(e->h, buf + done, part, &put, NULL)) {
+                DWORD le = GetLastError();
+                if (le == ERROR_NO_DATA || le == ERROR_BROKEN_PIPE) goto broken;
+                *err = errno_from_win(le);
+                return done ? done : -1;
+            }
+            if (put || part <= 512) break;
+        }
+        done += put;
+        if (put) k = 0;
+        if (done >= n) return done;
+        if (put) continue;
+        if (e->flags & O_NONBLOCK) { if (done) return done; *err = 35; return -1; }   // EAGAIN
+        if (sig_wait(blk(), 0, NULL, PIPE_STEP(k)) == -2) { if (done) return done; *err = D_EINTR; return -1; }
+        k++;
+    }
+broken:
+    if (done) return done;
+    *err = 32; sig_raise(D_SIGPIPE);                   // EPIPE, and SIGPIPE
+    return -1;
+}
+// open() of a FIFO: waits for the other end, as macOS does, unless O_NONBLOCK or O_RDWR
+static int fifo_open(fdent *e, const char *wp, int *err) {
+    WCHAR *w = wide_long(wp);
+    HANDLE f = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (f == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(f, &fi)) { *err = errno_from_win(GetLastError()); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); return 0; }
+    CloseHandle(f);
+    int acc = e->flags & O_ACCMODE;
+    uint64_t a[4] = { fi.dwVolumeSerialNumber, (uint64_t)fi.nFileIndexHigh << 32 | fi.nFileIndexLow, (uint64_t)acc, (e->flags & O_NONBLOCK) != 0 }, o[4] = { 0 };
+    int64_t r = server_call(blk(), OP_FIFO_OPEN, a, 4, NULL, 0, o, NULL, NULL);
+    if (r) { *err = (int)r; return 0; }
+    e->h = (HANDLE)(uintptr_t)o[0]; e->dir_pos = o[1];
+    for (int k = 0; acc != 2 && !(e->flags & O_NONBLOCK) && !fifo_peer(e, !acc, o[2]); k++)
+        if (sig_wait(blk(), 0, NULL, PIPE_STEP(k)) == -2) { CloseHandle(e->h); *err = D_EINTR; return 0; }
+    e->kind = FD_PIPE;
+    return 1;
+}
+
 static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     int kind, fd;
     char fl[LD_PATH], am[LD_PATH];
@@ -1144,6 +1236,13 @@ static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     DWORD attrs = GetFileAttributesW(w);
     int is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
     if ((flags & O_DIRECTORY) && !is_dir) { free(w); fd_unreserve(e); *err = attrs == INVALID_FILE_ATTRIBUTES ? D_ENOENT : D_ENOTDIR; return -1; }
+    if (attrs != INVALID_FILE_ATTRIBUTES && !is_dir && (attrs & FLAGS_MARK) && (ntfs_meta_get(wp).mode & MODE_FIFO)) {
+        free(w);
+        if ((flags & O_CREAT) && (flags & O_EXCL)) *err = D_EEXIST;
+        else if (fifo_open(e, wp, err)) return fd;
+        fd_unreserve(e);
+        return -1;
+    }
     DWORD access = is_dir ? GENERIC_READ : ((flags & O_ACCMODE) == 0 ? GENERIC_READ : (flags & O_ACCMODE) == 1 ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE);
     if ((flags & O_ACCMODE) && is_dir) { free(w); fd_unreserve(e); *err = D_EISDIR; return -1; }
     // O_TRUNC empties the file after opening it: CREATE_ALWAYS would drop its streams (its permissions, xattrs) too
@@ -1298,6 +1397,12 @@ static void fds_renamed(const char *w1, const char *w2, const char *m1, const ch
 // struct direntry (64-bit inodes): u64 d_ino, u64 d_seekoff, u16 d_reclen, u16 d_namlen, u8 d_type, char d_name[]
 #define DT_DIR 4
 #define DT_REG 8
+static int dir_fifo(const fdent *e, const WIN32_FIND_DATAW *fd, const char *name) {   // an entry of folder e that is a FIFO
+    char wp[LD_PATH + 1024];
+    if (!(fd->dwFileAttributes & FLAGS_MARK) || fd->nFileSizeLow || fd->nFileSizeHigh) return 0;
+    snprintf(wp, sizeof wp, "%s\\%s", e->path, name);
+    return (ntfs_meta_get(wp).mode & MODE_FIFO) != 0;
+}
 static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep) {
     WCHAR pat[LD_PATH + 8];
     WCHAR *w = wide_long(e->path);
@@ -1322,7 +1427,7 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
         *(uint64_t *)(r + 8) = idx;
         *(uint16_t *)(r + 16) = reclen;
         *(uint16_t *)(r + 18) = (uint16_t)nl;
-        r[20] = lnk ? 10 /* DT_LNK */ : (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DT_DIR : DT_REG;
+        r[20] = lnk ? 10 /* DT_LNK */ : (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DT_DIR : dir_fifo(e, &fd, name) ? 1 /* DT_FIFO */ : DT_REG;
         memcpy(r + 21, name, (size_t)nl + 1);
         used += reclen;
         e->dir_pos = idx;
@@ -1613,7 +1718,7 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     if (cmn & A_CMN_NAME) { name_ref = o; o += 8; }
     if (cmn & A_CMN_DEVID) PUT4(st->st_dev);
     if (cmn & A_CMN_FSID) { PUT4(st->st_dev); PUT4(0); }  // fsid_t
-    if (cmn & A_CMN_OBJTYPE) PUT4(lnk ? 5 : is_dir ? 2 : 1);   // VLNK / VDIR / VREG
+    if (cmn & A_CMN_OBJTYPE) PUT4(lnk ? 5 : is_dir ? 2 : (st->st_mode & 0170000) == S_IFIFO ? 7 : 1);   // VLNK / VDIR / VCHR / VFIFO / VREG
     if (cmn & A_CMN_OBJID) { PUT4(st->st_ino); PUT4(0); }        // fsobj_id_t: object number, generation
     if (cmn & A_CMN_OBJPERMANENTID) { PUT4(st->st_ino); PUT4(0); }
     if (cmn & A_CMN_CRTIME) PUTTS(st->st_birthtimespec);
@@ -2334,7 +2439,8 @@ static char *arg_cmdline(arglist *l, char *argfile) {      // argfile: MAX_PATH,
 }
 // fd i of the new image: our fd src, described (bsd_exec_fd). For fds above 2 a handle of its own, which it inherits.
 static int fd_spec_needed(int i, const fdent *e) {         // stdio: Windows hands it over, and kind_of tells these
-    return i > 2 || !(e->kind == FD_FILE || e->kind == FD_PIPE || e->kind == FD_NULL || e->kind == FD_CONSOLE) || (e->flags & (O_APPEND | O_NONBLOCK));
+    return i > 2 || !(e->kind == FD_FILE || e->kind == FD_PIPE || e->kind == FD_NULL || e->kind == FD_CONSOLE) || (e->flags & (O_APPEND | O_NONBLOCK)) ||
+           (e->kind == FD_PIPE && e->dir_pos);             // a FIFO's number
 }
 static void fd_spec(arglist *l, int i, fdent *e, HANDLE h) {
     char spec[LD_PATH + 160];
@@ -2731,7 +2837,7 @@ static int fd_readable(fdent *e) {
     case FD_PIPE: {
         DWORD avail = 0;
         if (!PeekNamedPipe(e->h, NULL, 0, NULL, &avail, NULL)) return 1;   // broken: read gives end of file
-        return avail > 0;
+        return avail > 0 || fifo_no_writer(e);
     }
     case FD_CONSOLE: {
         if (console_pending() > 0) return 1;
@@ -2891,7 +2997,9 @@ int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof) {
     case FD_PIPE: {
         DWORD avail = 0;
         if (!PeekNamedPipe(t->h, NULL, 0, NULL, &avail, NULL)) { *eof = 1; return 1; }
-        *data = avail; return avail > 0;
+        *data = avail;
+        if (!avail && fifo_no_writer(t)) { *eof = 1; return 1; }
+        return avail > 0;
     }
     case FD_FILE: {                                        // bytes from the offset to the end
         LARGE_INTEGER sz, pos, z = { 0 };
@@ -3065,14 +3173,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             int64_t r = sock_read(e, (void *)a2, (size_t)a3, err); if (r >= 0) *val = r; return 1;
         }
         if (e->kind == FD_CONSOLE && !po) { int64_t r = console_read(e, (uint8_t *)a2, (DWORD)a3, err); if (r >= 0) *val = r; return 1; }
-        if (e->kind == FD_PIPE && !po) {                   // can block for long: a signal ends it
-            BOOL ok;
-            if (sig_read(blk(), e->h, (void *)a2, (DWORD)a3, &got, &ok)) { *err = D_EINTR; return 1; }
-            if (ok) { *val = got; return 1; }
-            DWORD le = GetLastError();
-            if (le == ERROR_BROKEN_PIPE || le == ERROR_HANDLE_EOF) { *val = 0; return 1; }
-            *err = errno_from_win(le); return 1;
-        }
+        if (e->kind == FD_PIPE && !po) { int64_t r = pipe_read(e, (uint8_t *)a2, (DWORD)a3, err); if (r >= 0) *val = r; return 1; }
         if (!ReadFile(e->h, (void *)a2, (DWORD)a3, &got, po)) {
             DWORD le = GetLastError();
             if (le == ERROR_BROKEN_PIPE || le == ERROR_HANDLE_EOF) { *val = 0; return 1; }
@@ -3093,6 +3194,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         DWORD put = 0;
         OVERLAPPED o, *po = NULL;
         if (n == 154 || n == 415) { memset(&o, 0, sizeof o); o.Offset = (DWORD)a4; o.OffsetHigh = (DWORD)((uint64_t)a4 >> 32); po = &o; }
+        else if (e->kind == FD_PIPE) { int64_t r = pipe_write(e, (const uint8_t *)a2, (DWORD)a3, err); if (r >= 0) *val = r; return 1; }
         else if (e->kind == FD_FILE && (e->flags & O_APPEND)) { LARGE_INTEGER z = { 0 }; SetFilePointerEx(e->h, z, NULL, FILE_END); }
         if (!WriteFile(e->h, (const void *)a2, (DWORD)a3, &put, po)) {
             DWORD le = GetLastError();
@@ -3641,6 +3743,28 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         WCHAR *w = wide_long(wp);
         if (!CreateDirectoryW(w, NULL)) *err = errno_from_win(GetLastError());
         else new_mode(wp, n == 475 ? a3 : a2, 1);
+        free(w);
+        return 1;
+    }
+    case 132: case 14: case 553: case 554: {               // mkfifo(path, mode) / mknod(path, mode, dev) / mkfifoat, mknodat(fd, ...)
+        char ab[LD_PATH], wp[LD_PATH];
+        int at = n >= 553;
+        const char *p = at ? at_path(a1, (const char *)a2, ab, sizeof ab) : (const char *)a1;
+        uint32_t m = (uint32_t)(at ? a3 : a2);
+        d_stat64 st;
+        if (!p) { *err = D_EBADF; return 1; }
+        if ((n == 14 || n == 554) && (m & 0170000) != S_IFIFO) { *err = D_EPERM; return 1; }   // devices: only the kernel's own here
+        if (!lstat_path(p, &st)) { *err = D_EEXIST; return 1; }
+        win_path(p, wp, sizeof wp);
+        WCHAR *w = wide_long(wp);
+        HANDLE h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) *err = errno_from_win(GetLastError());
+        else {
+            CloseHandle(h);
+            ntfs_meta me = { 0, MODE_SET | MODE_FIFO | (m & 07777 & ~(uint32_t)umask_v) };
+            int we = ntfs_meta_set(wp, me);
+            if (we) { *err = errno_from_win((DWORD)we); DeleteFileW(w); }
+        }
         free(w);
         return 1;
     }

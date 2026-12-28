@@ -847,6 +847,7 @@ static kmsg *reply_no_exc_ports(int id) {
 
 static const char *server_root;      // --root: the macOS root (Windows path) of the loader that started us
 #include "iokit.c"
+#include "fifo.c"
 
 static void kernel_server(task *t, port *kp, kmsg *m) {
     const mach_msg_header_t *h = (const void *)m->data;
@@ -1683,6 +1684,15 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 }
             }
             break;
+        case OP_FIFO_OPEN: r.ret = fifo_open(t, q->a[0], q->a[1], (int)q->a[2], q->a[3] != 0, r.o); break;
+        case OP_FIFO_PEER: r.ret = fifo_peer(q->a[0], q->a[1] != 0, q->a[2]); break;
+        case OP_FIFO_WRITE: {
+            fifo *f = fifo_by_id(q->a[0]);
+            DWORD put = 0;
+            if (!f || !WriteFile(f->end[1], payload, q->len, &put, NULL)) r.ret = 5;   // EIO
+            r.o[0] = put;
+            break;
+        }
         case OP_TASK_FOR_PID: {        // no entitlement checks: every process here is the user's own
             task *p = task_by_mac_pid((DWORD)q->a[0]);
             if (!p) { r.ret = 5; break; }
@@ -2118,6 +2128,7 @@ static DWORD WINAPI watchdog(LPVOID p) {
     for (;;) {
         Sleep(500);
         AcquireSRWLockExclusive(&L);
+        fifo_sweep();
         int live = 0;                  // the decoder helper does not count
         DWORD helper = vfs_helper_pid();
         for (task *t = tasks; t; t = t->next) live += !t->dead && (!helper || t->pid != helper);
