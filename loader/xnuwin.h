@@ -65,6 +65,7 @@ typedef struct swapblk {
     int64_t a5_trace, a6_trace;
     // signals (signal.c)
     uint32_t sigmask;                  // blocked signals (per thread, as on macOS)
+    volatile LONG sig_pending;         // signals for this thread alone (pthread_kill), not yet taken
     uint32_t sig_saved_mask;           // sigsuspend: the mask to restore after the handler
     int sig_use_saved;
     int interrupted;                   // this syscall was cut short by a signal (EINTR, or restart with SA_RESTART)

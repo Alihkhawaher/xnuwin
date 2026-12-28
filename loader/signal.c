@@ -123,24 +123,27 @@ int sig_thread_suspend(uint32_t port, int resume) {   // resume 2: only whether 
 
 // wake every thread that would take sig: its waits end, its pipe read is
 // cancelled, and one running macOS code is stopped and sent to the handler
+static void wake_thread(swapblk *b);
 static void wake_threads(int sig) {
     AcquireSRWLockShared(&reg_lock);
     for (int i = 0; i < nthreads; i++) {
         swapblk *b = threads[i];
-        if (b->sigmask & BIT(sig)) continue;
-        SetEvent(b->wake);
-        kick(b);
-        // the reader may not have reached ReadFile yet: retry until it is out of it
-        for (int k = 0; k < 200 && b->in_io; k++) {
-            AcquireSRWLockExclusive(&b->io_lock);
-            int still = b->in_io;
-            if (still) CancelSynchronousIo(b->thread);
-            ReleaseSRWLockExclusive(&b->io_lock);
-            if (!still) break;
-            Sleep(1);
-        }
+        if (!(b->sigmask & BIT(sig))) wake_thread(b);
     }
     ReleaseSRWLockShared(&reg_lock);
+}
+static void wake_thread(swapblk *b) {
+    SetEvent(b->wake);
+    kick(b);
+    // the reader may not have reached ReadFile yet: retry until it is out of it
+    for (int k = 0; k < 200 && b->in_io; k++) {
+        AcquireSRWLockExclusive(&b->io_lock);
+        int still = b->in_io;
+        if (still) CancelSynchronousIo(b->thread);
+        ReleaseSRWLockExclusive(&b->io_lock);
+        if (!still) break;
+        Sleep(1);
+    }
 }
 
 static int blocked_everywhere(int sig) {
@@ -164,7 +167,30 @@ void sig_raise(int sig) {
     wake_threads(sig);
 }
 
-uint32_t sig_deliverable(swapblk *b) { return (uint32_t)pending & ~b->sigmask; }
+// pthread_kill: to the thread with this port, and to no other (Ruby's timer thread interrupts the main thread's system
+// calls so: given to whichever thread came first, the timer thread took it itself). 0, or a Darwin errno
+static int raise_thread(uint32_t port, int sig) {
+    int r = 3;                                         // ESRCH
+    AcquireSRWLockShared(&reg_lock);
+    for (int i = 0; i < nthreads && r; i++) {
+        swapblk *b = threads[i];
+        if (b->thread_port != port) continue;
+        r = 0;
+        uint64_t h = acts[sig].handler;
+        if (!sig || h == SIG_IGN || (h == SIG_DFL && dfl_ignores(sig))) break;
+        if (sig == D_SIGKILL || (h == SIG_DFL && !(b->sigmask & BIT(sig)))) { ReleaseSRWLockShared(&reg_lock); die(sig); }   // the default action is the whole process's
+        InterlockedOr(&b->sig_pending, (LONG)BIT(sig));
+        if (!(b->sigmask & BIT(sig))) wake_thread(b);
+    }
+    ReleaseSRWLockShared(&reg_lock);
+    return r;
+}
+
+uint32_t sig_deliverable(swapblk *b) { return (uint32_t)(pending | b->sig_pending) & ~b->sigmask; }
+// take one signal: the thread's own first, else the process's. 0: another thread was quicker
+static int claim(swapblk *b, int s) {
+    return (InterlockedAnd(&b->sig_pending, ~(LONG)BIT(s)) & (LONG)BIT(s)) || (InterlockedAnd(&pending, ~(LONG)BIT(s)) & (LONG)BIT(s));
+}
 
 int sig_wait(swapblk *b, int n, const HANDLE *hs, DWORD ms) {
     HANDLE w[MAXIMUM_WAIT_OBJECTS];
@@ -542,7 +568,7 @@ static int take_signal(swapblk *b) {
     uint32_t want;
     while ((want = sig_deliverable(b))) {
         int s = LOWEST(want);
-        if (!(InterlockedAnd(&pending, ~(LONG)BIT(s)) & (LONG)BIT(s))) continue;   // another thread took it
+        if (!claim(b, s)) continue;                    // another thread took it
         if (acts[s].handler == SIG_DFL) { if (!dfl_ignores(s)) die(s); continue; }
         if (acts[s].handler == SIG_IGN) continue;
         return s;
@@ -833,7 +859,7 @@ int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int6
         return 1;                                  // a newly unblocked signal is delivered on the way out
     }
     case 52:                                       // sigpending(set*)
-        if (a1) *(uint32_t *)a1 = (uint32_t)pending & b->sigmask;
+        if (a1) *(uint32_t *)a1 = (uint32_t)(pending | b->sig_pending) & b->sigmask;
         return 1;
     case 111: case 410: {                          // sigsuspend(mask) (by value) / _nocancel
         b->sig_saved_mask = b->sigmask; b->sig_use_saved = 1;
@@ -846,10 +872,10 @@ int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int6
     case 330: {                                    // __sigwait(set*, sig*)
         uint32_t set = a1 ? *(uint32_t *)a1 : 0;
         for (;;) {
-            uint32_t p = (uint32_t)pending & set;
+            uint32_t p = (uint32_t)(pending | b->sig_pending) & set;
             if (p) {
                 int s = LOWEST(p);
-                if (InterlockedAnd(&pending, ~(LONG)BIT(s)) & (LONG)BIT(s)) { if (a2) *(int32_t *)a2 = s; return 1; }
+                if (claim(b, s)) { if (a2) *(int32_t *)a2 = s; return 1; }
                 continue;
             }
             uint32_t m = b->sigmask;               // wait with the set unblocked, so raises reach us
@@ -864,10 +890,10 @@ int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int6
         if (a2 == 6 && ((int32_t)a1 == xnuwin_pid || !a1)) abort_report(b);
         *err = do_kill((int32_t)a1, (int)a2);
         return 1;
-    case 328:                                      // __pthread_kill(thread_port, sig): as process-directed
+    case 328:                                      // __pthread_kill(thread_port, sig)
         if (a2 < 0 || a2 >= NSIG) { *err = 22; return 1; }
         if (a2 == 6) abort_report(b);
-        if (a2) sig_raise((int)a2);
+        *err = raise_thread((uint32_t)a1, (int)a2);
         return 1;
     case 184:                                      // sigreturn(uctx, infostyle, token)
         if (!a1) return 1;                         // libsystem_kernel registering its token
