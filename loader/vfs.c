@@ -537,8 +537,8 @@ static int64_t getdirentries(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep)
     return (int64_t)used;
 }
 
-static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, int *err) {
-    if (!bsd_attrs_supported(al)) { *err = D_EINVAL; return -1; }
+static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, uint64_t opts, int *err) {
+    if (!bsd_attrs_supported(al, opts)) { *err = D_EINVAL; return -1; }
     vnode *vn = e->vn;
     if (!e->dir_pos || !vn->dir) dir_load(vn, e->mac_path);
     uint64_t used = 0;
@@ -551,7 +551,7 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
         d_stat64 st;
         to_stat((const xw_vstat *)r, &st);
         uint8_t ent[1400];
-        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent);
+        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent, opts);
         if (o && used + o > n) break;
         if (o) { memcpy(buf + used, ent, o); used += o; count++; }
         e->dir_pos++;
@@ -752,7 +752,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
     case 461: {                                            // getattrlistbulk(dirfd, alist, buf, size, options)
         if (!(e = vfd(a[0]))) return 0;
         if (e->vn->sec) { *err = D_ENOTDIR; return 1; }
-        int64_t c = getattrlistbulk(e, (const uint32_t *)a[1], (uint8_t *)a[2], (uint64_t)a[3], err);
+        int64_t c = getattrlistbulk(e, (const uint32_t *)a[1], (uint8_t *)a[2], (uint64_t)a[3], (uint64_t)a[4], err);
         if (c >= 0) *val = c;
         return 1;
     }

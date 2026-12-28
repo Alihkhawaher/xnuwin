@@ -1619,11 +1619,15 @@ static int attrs_supported_opts(const uint32_t *al, const char *fullpath, uint64
                   cmn, vol, dirb, file, fork, (unsigned long long)opts);
     return ok;
 }
-static int attrs_supported(const uint32_t *al, const char *fullpath) {
-    return attrs_supported_opts(al, fullpath, FSOPT_PACK_INVAL_ATTRS) && !al[2] && !al[3] && !al[5];
+// For getattrlistbulk: no volume attributes there. (A folder's own, ATTR_DIR_ENTRYCOUNT and such, were refused too:
+// NSFileManager then found no files in the folder, runningboardd had none of its attribute domains, and no app started
+// by `open` or the Dock: "Could not find plist for domain attribute".)
+int bsd_attrs_supported(const uint32_t *al, uint64_t opts) {
+    int ok = attrs_supported_opts(al, NULL, opts) && !al[2];
+    if (!ok) LOG("getattrlistbulk: attributes common %08x vol %08x dir %08x file %08x fork %08x (options 0x%llx) not supported yet\n",
+                 al[1], al[2], al[3], al[4], al[5], (unsigned long long)opts);
+    return ok;
 }
-
-int bsd_attrs_supported(const uint32_t *al) { return attrs_supported(al, NULL); }
 
 // getattrlist of volume attributes: the common ones asked for (of the volume), then the volume's in bit order
 // getattrlist of volume attributes: the common ones asked for (of the volume), then the volume's in bit
@@ -1812,15 +1816,12 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     memcpy(ent, &o, 4);
     return o;
 }
-static uint32_t attr_entry(const uint32_t *al, const char *name, const char *fullpath, const d_stat64 *st, uint8_t *ent, uint32_t cap) {
-    return attr_entry_opts(al, name, fullpath, st, ent, cap, FSOPT_PACK_INVAL_ATTRS, 0);
-}
-uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap) {
-    return attr_entry(al, name, NULL, st, ent, cap);
+uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap, uint64_t opts) {
+    return attr_entry_opts(al, name, NULL, st, ent, cap, opts, 0);
 }
 
-static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, int *err) {
-    if (!bsd_attrs_supported(al)) { *err = D_EINVAL; return -1; }
+static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, uint64_t opts, int *err) {
+    if (!bsd_attrs_supported(al, opts)) { *err = D_EINVAL; return -1; }
     WCHAR pat[LD_PATH + 8];
     WCHAR *w = wide_long(e->path);
     _snwprintf(pat, LD_PATH + 8, L"%s\\*", w);
@@ -1862,7 +1863,7 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
             st.st_size = ntfs_readlink(wp, t, sizeof t, &tl) ? 0 : tl;
         }
         uint8_t ent[1400];
-        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent);
+        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent, opts);
         if (!o) continue;                                 // name too long for our scratch entry
         if (used + o > n) { idx--; break; }
         memcpy(buf + used, ent, o);
@@ -3697,7 +3698,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     }
     case 461: {                                            // getattrlistbulk(dirfd, alist, buf, size, options)
         if (!(e = fd_get(a1)) || e->kind != FD_DIR) { *err = e ? D_ENOTDIR : D_EBADF; return 1; }
-        int64_t r = getattrlistbulk(e, (const uint32_t *)a2, (uint8_t *)a3, (uint64_t)a4, err);
+        int64_t r = getattrlistbulk(e, (const uint32_t *)a2, (uint8_t *)a3, (uint64_t)a4, (uint64_t)a5, err);
         if (r >= 0) *val = r;
         return 1;
     }

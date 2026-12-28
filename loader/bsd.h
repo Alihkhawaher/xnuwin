@@ -98,8 +98,8 @@ void bsd_win_path(const char *mac, char *out, size_t n);       // absolute macOS
 const char *bsd_real_parent(const char *p, char *out, size_t n);   // p with its folder's system-volume links followed
 const char *bsd_root(void);
 // One getattrlistbulk entry (attribute list al) into ent: its length, or 0 if it does not fit
-uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap);
-int bsd_attrs_supported(const uint32_t *al);
+uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap, uint64_t opts);
+int bsd_attrs_supported(const uint32_t *al, uint64_t opts);
 void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packed next (0: each its own)
 
 // shreg.c: the shared region (dyld's shared cache)
