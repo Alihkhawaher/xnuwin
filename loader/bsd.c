@@ -666,6 +666,63 @@ static ntfs_meta ntfs_meta_of(const char *wp) {            // read only where th
     free(w);
     return a != INVALID_FILE_ATTRIBUTES && (a & FLAGS_MARK) ? ntfs_meta_get(wp) : (ntfs_meta){ 0, 0 };
 }
+// ---- access control lists (chmod +a, ls -le, cp -p) ----
+// A file's ACL is kept in a stream of its own, ":xnuwin.acl", as macOS hands it over: {u32 entries, u32 flags, then 24
+// bytes each}. It is kept, shown and copied, not enforced: like the permissions here, it doesn't stop anybody (Windows'
+// own rights decide). A new file doesn't inherit its folder's either.
+// struct kauth_filesec: u32 magic, owner's and group's UUIDs (16 each), then that list.
+#define FILESEC_MAGIC 0x012cc16du
+#define FILESEC_SIZE(n) (44u + 24u * (n))
+#define ACL_MAX 128u
+static HANDLE acl_open(const char *wp, DWORD access, DWORD how) {
+    WCHAR *w = wide_long(wp), *s = malloc((wcslen(w) + 16) * sizeof *s);
+    wcscpy(s, w); wcscat(s, L":xnuwin.acl");
+    HANDLE h = access ? CreateFileW(s, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, how, 0, NULL) : NULL;
+    if (!access && !DeleteFileW(s)) h = INVALID_HANDLE_VALUE;
+    free(s); free(w);
+    return h;
+}
+static int acl_set(const char *wp, const uint8_t *fs) {    // an errno. fs: a kauth_filesec, or 1: remove the ACL
+    uint32_t n = 0;
+    if ((uintptr_t)fs != 1) {
+        memcpy(&n, fs + 36, 4);
+        if (*(const uint32_t *)fs != FILESEC_MAGIC) return D_EINVAL;
+        if (n == 0xFFFFFFFFu) return 0;                    // KAUTH_FILESEC_NOACL: nothing about an ACL
+        if (n > ACL_MAX) return D_EINVAL;
+    }
+    if (!n) {
+        if (acl_open(wp, 0, 0) != INVALID_HANDLE_VALUE) return 0;
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND ? 0 : errno_from_win(e);
+    }
+    HANDLE h = acl_open(wp, GENERIC_WRITE, CREATE_ALWAYS);
+    if (h == INVALID_HANDLE_VALUE) return errno_from_win(GetLastError());
+    FILETIME keep = { 0xFFFFFFFF, 0xFFFFFFFF };            // the file's dates stay as they are
+    SetFileTime(h, NULL, &keep, &keep);
+    DWORD put = 0, want = 8 + 24 * n;
+    int r = WriteFile(h, fs + 36, want, &put, NULL) && put == want ? 0 : 5;
+    CloseHandle(h);
+    if (r) acl_open(wp, 0, 0);
+    return r;
+}
+// stat64_extended's: the size it takes into *size, and the kauth_filesec itself if there is room for it
+static void acl_get(const char *wp, uint8_t *out, uint64_t *size) {
+    if (!size) return;
+    uint64_t room = *size;
+    *size = 0;
+    HANDLE h = wp ? acl_open(wp, GENERIC_READ, OPEN_EXISTING) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint8_t b[8 + 24 * ACL_MAX]; DWORD got = 0; uint32_t n;
+    BOOL ok = ReadFile(h, b, sizeof b, &got, NULL);
+    CloseHandle(h);
+    memcpy(&n, b, 4);
+    if (!ok || got < 8 || !n || n > ACL_MAX || got != 8 + 24 * n) return;
+    *size = FILESEC_SIZE(n);
+    if (!out || room < *size) return;
+    memset(out, 0, 36);
+    *(uint32_t *)out = FILESEC_MAGIC;
+    memcpy(out + 36, b, got);
+}
 static int ntfs_flags_set(const char *wp, uint32_t f) {    // 0 or a Windows error
     ntfs_meta m = ntfs_meta_of(wp);
     if (m.flags == f) return path_present(wp) ? 0 : ERROR_FILE_NOT_FOUND;
@@ -3105,7 +3162,13 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 341: case 342:                                    // stat64/lstat64_extended(path, buf, xsec, xsec_size)
-        if (a4) *(uint64_t *)a4 = 0;                       // no ACLs
+        if (a4) {
+            char ab[LD_PATH], fl[LD_PATH], wp[LD_PATH];
+            const char *p = at_path(AT_FDCWD, (const char *)a1, ab, sizeof ab);
+            int k, none = !p || is_special(p, &k) || (n == 342 && is_link(p));   // (a link has none)
+            if (!none) win_path(follow_links(p, fl, sizeof fl), wp, sizeof wp);
+            acl_get(none ? NULL : wp, (uint8_t *)a3, (uint64_t *)a4);
+        }
         a3 = a2; a2 = a1; a1 = AT_FDCWD; a4 = n == 342 ? 0x20 : 0;   // as fstatat (AT_SYMLINK_NOFOLLOW for lstat)
         /* fall through */
     case 470: {                                            // fstatat64(fd, path, buf, flag)
@@ -3117,7 +3180,10 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 343:                                              // fstat64_extended(fd, buf, acl, acl_size): copyfile's (cp, install, ditto)
-        if (a4) *(uint64_t *)a4 = 0;                       // no ACLs
+        if (a4) {
+            e = fd_get(a1);
+            acl_get(e && (e->kind == FD_FILE || e->kind == FD_DIR) && !e->linklen ? e->path : NULL, (uint8_t *)a3, (uint64_t *)a4);
+        }
         /* fall through */
     case 339: {                                            // fstat64
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
@@ -3318,8 +3384,19 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 39: { extern DWORD xnuwin_ppid(void); *val = xnuwin_ppid(); return 1; }   // getppid (1 = launchd)
     case 327: *val = 0; return 1;                          // issetugid
     case 278: case 60: *val = umask_v; bsd_umask_set((int)a1); return 1;   // umask_extended, umask
-    case 277: return bsd_syscall(5, a1, a2, (int32_t)a5 == -1 ? 0666 : a5, 0, 0, 0, val, err);    // open_extended(path, flags, uid, gid, mode, acl)
-    case 292: return bsd_syscall(136, a1, (int32_t)a4 == -1 ? 0777 : a4, 0, 0, 0, 0, val, err);   // mkdir_extended(path, uid, gid, mode, acl)
+    case 277: {                                            // open_extended(path, flags, uid, gid, mode, acl): the ACL is for a new file
+        d_stat64 st;
+        int made = a6 && a6 != 1 && (a2 & O_CREAT) && stat_path((const char *)a1, &st) == D_ENOENT;
+        bsd_syscall(5, a1, a2, (int32_t)a5 == -1 ? 0666 : a5, 0, 0, 0, val, err);
+        if (!*err && made && (e = fd_get(*val)) && e->path) *err = acl_set(e->path, (const uint8_t *)a6);
+        if (*err && made && *val >= 0) { bsd_syscall(6, *val, 0, 0, 0, 0, 0, val, &(int){ 0 }); *val = -1; }
+        return 1;
+    }
+    case 292: {                                            // mkdir_extended(path, uid, gid, mode, acl)
+        bsd_syscall(136, a1, (int32_t)a4 == -1 ? 0777 : a4, 0, 0, 0, 0, val, err);
+        if (!*err && a5 && a5 != 1) bsd_syscall(282, a1, -101, -101, -1, a5, 0, val, err);
+        return 1;
+    }
     case 79: if (a1 > 0 && a2) ((uint32_t *)a2)[0] = GID; *val = 1; return 1;   // getgroups
     // process groups: this process's own is kept (and passed on by fork and execve); others' are not known
     case 81: *val = xnuwin_pgid; return 1;                 // getpgrp
@@ -4026,10 +4103,10 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (a2) *(uint32_t *)a2 = GID;
         return 1;
     case 191: case 192: {                                  // pathconf(path, name) / fpathconf(fd, name)
-        static const int64_t v[28] = { 0, 32767, 255, 255, 255, 1024, 512, 1, 1, 0, 255, 0, 1, 0, 0, 1,
+        static const int64_t v[28] = { 0, 32767, 255, 255, 255, 1024, 512, 1, 1, 0, 255, 0, 1, 1, 0, 1,
                                        4096, 0, 64, 0, 4096, 1 << 20, 4096, 4096, 1024, 1, 18, 4096 };
         // LINK_MAX MAX_CANON MAX_INPUT NAME_MAX PATH_MAX PIPE_BUF CHOWN_RESTRICTED NO_TRUNC VDISABLE
-        // NAME_CHARS_MAX CASE_SENSITIVE(0: NTFS is not) CASE_PRESERVING ... 2_SYMLINKS ALLOC_SIZE_MIN
+        // NAME_CHARS_MAX CASE_SENSITIVE(0: NTFS is not) CASE_PRESERVING EXTENDED_SECURITY(ACLs) ... 2_SYMLINKS ALLOC_SIZE_MIN
         // ASYNC_IO FILESIZEBITS PRIO_IO REC_INCR/MAX/MIN_XFER_SIZE REC_XFER_ALIGN SYMLINK_MAX SYNC_IO
         // XATTR_SIZE_BITS MIN_HOLE_SIZE
         if (n == 192 && !fd_get(a1)) { *err = D_EBADF; return 1; }
@@ -4038,8 +4115,22 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 282: case 283: {                                  // chmod_extended(path, uid, gid, mode, acl) / fchmod_extended(fd, ...)
-        const uint32_t *fs = (const uint32_t *)a5;         // struct kauth_filesec: its ACL's entry count at 36
-        if (a5 && a5 != 1 && fs[9] && fs[9] != 0xFFFFFFFFu) { *err = 45; return 1; }   // ENOTSUP: no ACLs here (1: remove them)
+        if (a5) {                                          // a struct kauth_filesec, or 1: no ACL any more
+            char ab[LD_PATH], fl[LD_PATH], wp[LD_PATH];
+            int k;
+            if (n == 283) {
+                if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+                int file = (e->kind == FD_FILE || e->kind == FD_DIR) && e->path && !e->linklen;
+                if (file) *err = acl_set(e->path, (const uint8_t *)a5);
+                else if (a5 != 1 && ((const uint32_t *)a5)[9] + 1 > 1) *err = e->kind == FD_VFS ? D_EROFS : 45;   // ENOTSUP
+            } else {
+                const char *p = at_path(AT_FDCWD, (const char *)a1, ab, sizeof ab);
+                if (!p || is_special(p, &k)) { *err = p ? 45 : D_EFAULT; return 1; }
+                win_path(follow_links(p, fl, sizeof fl), wp, sizeof wp);
+                *err = path_present(wp) ? acl_set(wp, (const uint8_t *)a5) : D_ENOENT;
+            }
+            if (*err) return 1;
+        }
         if ((int32_t)a4 == -1) return 1;                   // the mode stays
         return bsd_syscall(n == 282 ? 15 : 124, a1, a4, 0, 0, 0, 0, val, err);
     }
@@ -4113,6 +4204,11 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
                 if (memcmp(p, none, 32)) xa_set(wp, "com.apple.FinderInfo", p, 32, 0); else xa_remove(wp, "com.apple.FinderInfo");
             } else if (m == 0x20000) ntfs_mode_set(wp, *(const uint32_t *)p);   // _ACCESSMASK
             else if (m == 0x40000) ntfs_flags_set(wp, *(const uint32_t *)p);    // _FLAGS
+            else if (m == 0x400000) {                      // _EXTENDED_SECURITY: {i32 offset from here, u32 length} of a kauth_filesec
+                const uint8_t *fs = p + *(const int32_t *)p; uint32_t fl2 = *(const uint32_t *)(p + 4);
+                if (fs < p || fs > end || fl2 > (uint64_t)(end - fs) || fl2 < 44 || (*(const uint32_t *)(fs + 36) + 1 > 1 && fl2 < FILESEC_SIZE((uint64_t)*(const uint32_t *)(fs + 36)))) { *err = D_EINVAL; return 1; }
+                if ((*err = acl_set(wp, fs))) return 1;
+            }
             p += len;                                      // the others (owner, group, backup and added date...): accepted
         }
         if (has[0] || has[1] || has[2]) *err = set_dates(h, wp, has[0] ? &t[0] : NULL, has[1] ? &t[1] : NULL, has[2] ? &t[2] : NULL);
