@@ -41,6 +41,7 @@ static uint32_t cur_op; static unsigned long cur_pid;   // -v: the request being
 #define KERN_INVALID_NAME         15
 #define KERN_INVALID_RIGHT        17
 #define KERN_INVALID_VALUE        18
+#define KERN_FAILURE              5
 #define KERN_TERMINATED           37
 #define KERN_OPERATION_TIMED_OUT  49
 #define MIG_BAD_ID                (-303)
@@ -101,8 +102,8 @@ typedef struct port port;
 typedef struct task task;
 typedef struct kmsg kmsg;
 
-enum { KO_NONE, KO_TASK, KO_THREAD, KO_HOST, KO_SEMAPHORE, KO_BOOTSTRAP, KO_CLOCK, KO_SESSION, KO_MEMENTRY, KO_IOMAIN, KO_IOOBJECT, KO_IOITER, KO_IOCONNECT, KO_TASKTOKEN, KO_IOSURFACE, KO_FILEPORT };
-static const char *ko_name[] = { "port", "task", "thread", "host", "semaphore", "bootstrap", "clock", "audit session", "memory entry", "IOKit main", "IOKit object", "IOKit iterator", "IOKit connection", "task identity token", "IOSurface", "fileport" };
+enum { KO_NONE, KO_TASK, KO_THREAD, KO_HOST, KO_SEMAPHORE, KO_BOOTSTRAP, KO_CLOCK, KO_SESSION, KO_MEMENTRY, KO_IOMAIN, KO_IOOBJECT, KO_IOITER, KO_IOCONNECT, KO_TASKTOKEN, KO_IOSURFACE, KO_FILEPORT, KO_PSET };
+static const char *ko_name[] = { "port", "task", "thread", "host", "semaphore", "bootstrap", "clock", "audit session", "memory entry", "IOKit main", "IOKit object", "IOKit iterator", "IOKit connection", "task identity token", "IOSurface", "fileport", "processor set" };
 
 struct port {
     int ko;
@@ -869,7 +870,7 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             if (m->size < 40) { r = reply_simple(id, MIG_BAD_ARGUMENTS); break; }
             int flavor = *(const int32_t *)(m->data + 32);
             uint32_t maxcnt = *(const uint32_t *)(m->data + 36), cnt = 0;
-            int32_t out[16] = { 0 };
+            _Alignas(8) int32_t out[96] = { 0 };
             if (flavor == 15) {        // TASK_AUDIT_TOKEN: auid, euid, egid, ruid, rgid, pid, asid, pidversion
                 int32_t u = (int32_t)tt->uid, g = u ? 20 : 0;
                 int32_t tok[8] = { tt->auid_set ? (int32_t)tt->auid : u, u, g, tt->ruid_diff ? (int32_t)tt->ruid : u, g, (int32_t)(tt->mac_pid ? tt->mac_pid : tt->pid / 4), (int32_t)tt->asid, 1 };
@@ -1113,6 +1114,28 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             r = reply_port(id, (right){ clock_ports[cid], PORT_SEND });
             break;
         }
+        if ((id == 216 || id == 219) && m->size >= 40) {   // host_statistics, host_statistics64(host, flavor, count) -> info[count]
+            _Alignas(8) int32_t out[40] = { 0 };
+            uint32_t cnt = 0, maxcnt = *(const uint32_t *)(m->data + 36);
+            int kr = host_measure(id, *(const int32_t *)(m->data + 32), out, &cnt);
+            r = reply_simple(id, kr);
+            if (kr) break;
+            if (cnt > maxcnt) cnt = maxcnt;
+            r->data = realloc(r->data, 40 + cnt * 4);
+            *(uint32_t *)(r->data + 36) = cnt;
+            memcpy(r->data + 40, out, cnt * 4);
+            r->size = 40 + cnt * 4;
+            ((mach_msg_header_t *)r->data)->msgh_size = r->size;
+            break;
+        }
+        if (id == 419 || id == 420) {  // host_processor_sets -> the names of the sets; host_processor_set_priv(name) -> it
+            static port *pset;         // the one set there is; its name is it (who may use it is not checked here)
+            if (!pset) pset = port_new(KO_PSET);
+            if (id == 420) { r = reply_port(id, (right){ pset, PORT_SEND }); break; }
+            r = reply_ports(id, 1);
+            add_port(r, pset);
+            break;
+        }
         if (id == 205) { io_init(); r = reply_port(id, (right){ io_main_port, PORT_SEND }); break; }   // host_get_io_main
         if (id == 412) {               // host_get_special_port(host, node, which): HOST_PORT (1) is the host port; others none
             int which = m->size >= 40 ? *(const int32_t *)(m->data + 36) : 0;
@@ -1124,6 +1147,11 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
         if (id == 414) { r = reply_simple(id, KERN_SUCCESS); break; }   // host_set_exception_ports: accepted
         if (id == 415) { r = reply_no_exc_ports(id); break; }           // host_get_exception_ports: none set
         VLOG("pid %lu: MIG id %d to host port: not implemented\n", t->pid, id);
+        r = reply_simple(id, MIG_BAD_ID);
+        break;
+    case KO_PSET:                      // processor_set_tasks, processor_set_tasks_with_flavor (control, read, ...: the same port)
+        if (id == 4005 || id == 4010) { r = reply_tasks(id); break; }
+        VLOG("pid %lu: MIG id %d to processor set: not implemented\n", t->pid, id);
         r = reply_simple(id, MIG_BAD_ID);
         break;
     case KO_CLOCK:
@@ -1732,6 +1760,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
         case OP_PROC_LIST:
             out = proc_list((DWORD)q->a[0], &outlen);
             break;
+        case OP_LOADAVG:
+            for (int k = 0; k < 3; k++) r.o[k] = (uint64_t)(loadavg[k] * 2048);
+            break;
         case OP_PROC_ARGS: {
             task *p = task_by_mac_pid((DWORD)q->a[0]);
             if (!p) { r.ret = 3; break; }  // ESRCH
@@ -2173,9 +2204,10 @@ static int idle_mounted_ms = 600000;
 static DWORD WINAPI watchdog(LPVOID p) {
     (void)p;
     int idle_ms = 0;
-    for (;;) {
+    for (int n = 0;; n++) {
         Sleep(500);
         AcquireSRWLockExclusive(&L);
+        if (n % 10 == 0) load_sample();
         int live = 0;                  // the decoder helper does not count
         DWORD helper = vfs_helper_pid();
         for (task *t = tasks; t; t = t->next) live += !t->dead && (!helper || t->pid != helper);

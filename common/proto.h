@@ -93,6 +93,7 @@ enum {
                            //   (a fork child: its parent's); ret ESRCH (3)
     OP_PROC_GROUP,         // a[0] 1 this task is in process group a[1] now / 2 it made a session (setsid: its own
                            //   group too, no terminal) / 3 its controlling terminal is a[1] (a dev_t; 0: none)
+    OP_LOADAVG,            // -> o[0..2] the load over 1, 5 and 15 minutes, times 2048 (server/procs.c)
 
     // ---- mounted file systems (server/vfs.c). ret: 0, or a Darwin errno ----
     OP_MOUNT = 64,         // a[0] flags; payload "fstype\0mount point\0Windows image path\0root\0"

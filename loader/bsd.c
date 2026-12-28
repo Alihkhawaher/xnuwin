@@ -1957,6 +1957,39 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     if (!strcmp(name, "hw.memsize")) return sysctl_int(old, oldlenp, (int64_t)ms.ullTotalPhys, 8);
     if (!strcmp(name, "kern.argmax")) return sysctl_int(old, oldlenp, 1048576, 4);
     if (!strcmp(name, "hw.cachelinesize")) return sysctl_int(old, oldlenp, 64, *oldlenp >= 8 ? 8 : 4);
+    if (!strcmp(name, "sysctl.proc_cputype")) return sysctl_int(old, oldlenp, 0x01000007, 4);   // of a pid behind it: all are x86_64
+    if (!strcmp(name, "vm.loadavg")) {                     // struct loadavg: three numbers, and what 1.0 is
+        int32_t v[6] = { 0 };
+        if (old) {
+            uint64_t o[4] = { 0 }; uint8_t *out = NULL; uint32_t outlen = 0;
+            if (*oldlenp < sizeof v) return D_ENOMEM;
+            if (server_call(blk(), OP_LOADAVG, NULL, 0, NULL, 0, o, &out, &outlen)) { free(out); return D_ENOENT; }
+            free(out);
+            for (int i = 0; i < 3; i++) v[i] = (int32_t)o[i];
+            v[4] = 2048;
+            memcpy(old, v, sizeof v);
+        }
+        *oldlenp = sizeof v;
+        return 0;
+    }
+    if (!strcmp(name, "vm.swapusage")) {                   // struct xsw_usage: total, free, used, page size: Windows's page files
+        uint64_t v[4] = { 0, 0, 0, 4096 };
+        if (old) {
+            typedef LONG (NTAPI *query_t)(ULONG, PVOID, ULONG, PULONG);
+            query_t query = (query_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+            _Alignas(8) uint8_t pf[8192]; ULONG got = 0;
+            if (*oldlenp < sizeof v) return D_ENOMEM;
+            if (query && query(18 /* SystemPageFileInformation */, pf, sizeof pf, &got) >= 0 && got)
+                for (const uint32_t *f = (const uint32_t *)pf;; f = (const uint32_t *)((const uint8_t *)f + f[0])) {
+                    v[0] += (uint64_t)f[1] << 12; v[2] += (uint64_t)f[2] << 12;
+                    if (!f[0]) break;
+                }
+            v[1] = v[0] - v[2];
+            memcpy(old, v, sizeof v);
+        }
+        *oldlenp = sizeof v;
+        return 0;
+    }
     if (!strcmp(name, "sysctl.proc_translated")) return sysctl_int(old, oldlenp, 0, 4);
     if (!strcmp(name, "kern.secure_kernel") || !strcmp(name, "security.mac.amfi.developer_mode_status") ||
         !strcmp(name, "security.mac.lockdown_mode_state"))
@@ -2009,6 +2042,10 @@ static int sysctl_name2mib(const char *name, int *out, size_t *outlen) {
 static int sysctl_mib(const int *mib, unsigned n, void *old, size_t *oldlenp) {
     if (n == 2 && mib[0] == CTL_XNUWIN && mib[1] >= 0 && mib[1] < nknown)
         return sysctl_by_name(known_names[mib[1]], old, oldlenp);
+    if (n == 3 && mib[0] == CTL_XNUWIN && mib[1] >= 0 && mib[1] < nknown && !strcmp(known_names[mib[1]], "sysctl.proc_cputype"))
+        return sysctl_by_name(known_names[mib[1]], old, oldlenp);
+    if (n == 2 && mib[0] == 2 && (mib[1] == 2 || mib[1] == 5))         // CTL_VM: VM_LOADAVG (getloadavg), VM_SWAPUSAGE
+        return sysctl_by_name(mib[1] == 2 ? "vm.loadavg" : "vm.swapusage", old, oldlenp);
     if (n >= 2 && mib[0] == CTL_KERN) {
         int pr;
         if (procs_sysctl(mib, n, old, oldlenp, &pr)) return pr;      // KERN_PROC, KERN_PROCARGS2 (procs.c)
@@ -2041,9 +2078,10 @@ static int sysctl_mib(const int *mib, unsigned n, void *old, size_t *oldlenp) {
         char v[256];
         size_t vl = sizeof v;
         int isstr = !sysctl_by_name_quiet(name, v, &vl) && vl && vl != 4 && vl != 8;
-        int tv = !strcmp(name, "kern.boottime");               // a struct timeval: sysctl(8) prints it as a date
+        const char *tv = !strcmp(name, "kern.boottime") ? "S,timeval" : !strcmp(name, "vm.loadavg") ? "S,loadavg" :
+                         !strcmp(name, "vm.swapusage") ? "S,xsw_usage" : NULL;   // structs sysctl(8) knows how to print
         uint32_t kind = tv ? 5 : isstr ? 3 : probe == 8 ? 4 : 2;   // CTLTYPE_OPAQUE (a struct), _STRING, _QUAD, _INT
-        const char *fmt = tv ? "S,timeval" : isstr ? "A" : probe == 8 ? "Q" : "I";
+        const char *fmt = tv ? tv : isstr ? "A" : probe == 8 ? "Q" : "I";
         size_t need = 4 + strlen(fmt) + 1;
         if (old) {
             if (*oldlenp < need) return D_ENOMEM;

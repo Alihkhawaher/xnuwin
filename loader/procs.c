@@ -144,6 +144,24 @@ static void fill_taskinfo(const xw_proc *p, uint8_t *u) {                  // st
     }
     free(s);
 }
+// proc_pid_rusage(pid, RUSAGE_INFO_V0 to _V6): struct rusage_info_v6 begins with the older ones. What Windows measures;
+// the rest is 0 (instructions, energy, wakeups, the children's)
+static int fill_rusage(const xw_proc *p, int64_t flavor, uint8_t *u) {
+    static const uint16_t size[7] = { 96, 144, 160, 232, 296, 304, 464 };
+    uint8_t v[464] = { 0 };
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->winpid);
+    if (!h) return 3;                                                      // ESRCH: it just ended
+    FILETIME c, x, k = { 0 }, us = { 0 }; wp_mem m; IO_COUNTERS io; ULONG64 cycles = 0;
+    GetProcessTimes(h, &c, &x, &k, &us);
+    put64(v, 16, ((uint64_t)us.dwHighDateTime << 32 | us.dwLowDateTime) * 100);   // ns: Mach's time unit here
+    put64(v, 24, ((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) * 100);
+    if (wp_memory(h, &m)) { put64(v, 64, m.rss); put64(v, 72, m.private_rss); }   // the footprint: as in task_info
+    if (GetProcessIoCounters(h, &io)) { put64(v, 144, io.ReadTransferCount); put64(v, 152, io.WriteTransferCount); }
+    if (QueryProcessCycleTime(h, &cycles)) put64(v, 256, cycles);
+    CloseHandle(h);
+    memcpy(u, v, size[flavor]);
+    return 0;
+}
 // 1: answered (or *err)
 int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err) {
     (void)arg;
@@ -170,6 +188,14 @@ int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf
         if (flavor != 3) fill_taskinfo(p, (uint8_t *)buf + (flavor == 2 ? 136 : 0));
         free(p);
         *val = need;
+        return 1;
+    }
+    if (call == 9 && flavor >= 0 && flavor <= 6) {                         // PROC_INFO_CALL_PIDRUSAGE (it passes no size)
+        uint32_t n;
+        if (!buf) { *err = 14; return 1; }                                 // EFAULT
+        xw_proc *p = pid > 0 ? plist((uint32_t)pid, &n) : NULL;
+        *err = p ? fill_rusage(p, flavor, buf) : 3;                        // ESRCH
+        free(p);
         return 1;
     }
     return 0;

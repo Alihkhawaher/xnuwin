@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {                       // SYSTEM_THREAD_INFORMATION (x64)
     uint64_t kernel, user, created;    // 100 ns units; created: FILETIME
@@ -57,6 +58,20 @@ static inline const wp_proc *wp_find(const wp_proc *p, DWORD pid) {
 static inline const wp_thread *wp_find_thread(const wp_proc *p, DWORD tid) {
     for (uint32_t i = 0; p && i < p->nthreads; i++) if (p->th[i].tid == tid) return &p->th[i];
     return NULL;
+}
+// A process's memory counters (VM_COUNTERS_EX2): the virtual size and the private working set (Task Manager's
+// "Memory"), which GetProcessMemoryInfo leaves out. h: PROCESS_QUERY_LIMITED_INFORMATION. 0: none
+typedef struct {
+    uint64_t peak_vsize, vsize; uint32_t faults, pad; uint64_t peak_rss, rss, quota[4], pagefile, peak_pagefile;
+    uint64_t private_bytes, private_rss, shared;           // private_rss: Windows 10 1709 and later, else 0
+} wp_mem;
+static inline int wp_memory(HANDLE h, wp_mem *m) {
+    typedef LONG (NTAPI *query_t)(HANDLE, int, PVOID, ULONG, PULONG);
+    static query_t query;
+    if (!query) query = (query_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    memset(m, 0, sizeof *m);
+    if (!query || !h) return 0;
+    return query(h, 3 /* ProcessVmCounters */, m, sizeof *m, NULL) >= 0 || query(h, 3, m, 88, NULL) >= 0;
 }
 // Seconds a waiting thread has waited (its wait_time and the system's tick count, both in clock ticks)
 static inline uint32_t wp_wait_seconds(const wp_thread *t) {
