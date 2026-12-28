@@ -192,6 +192,7 @@ static void fd_copy(fdent *dst, const fdent *src) {
         extern void bsd_kq_retain(struct kqueue_s *);
         if (src->kind == FD_KQUEUE) bsd_kq_retain(src->kq);   // one queue for both
         dst->priv = NULL;                                  // (a dup'd NECP fd starts with no clients)
+        dst->vgen = 0;                                     // a watch is on one fd: a dup's close doesn't end it
         DuplicateHandle(GetCurrentProcess(), src->h, GetCurrentProcess(), &dst->h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     }
     dst->path = src->path ? _strdup(src->path) : NULL;
@@ -688,6 +689,8 @@ static int xa_set(const char *wp, const char *name, const void *buf, uint64_t si
         if (h == INVALID_HANDLE_VALUE) r = GetLastError() == ERROR_ACCESS_DENIED ? 1 : 5;
         else {
             DWORD put = 0;
+            FILETIME keep = { 0xFFFFFFFF, 0xFFFFFFFF };        // the file's dates stay as they are
+            SetFileTime(h, NULL, &keep, &keep);
             if (size && !WriteFile(h, buf, (DWORD)size, &put, NULL)) r = 5;
             CloseHandle(h);
         }
@@ -1042,6 +1045,7 @@ static int fcntl_lock(fdent *e, int cmd, uint8_t *fl, int *err) {
 }
 
 static void fd_close(fdent *e) {
+    if (e->vgen) vnw_fd_closed(e->vgen);
     locks_on_close(e);
     if (e->kind == FD_VFS) { vfs_release(e->vn); e->h = NULL; }
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
@@ -2547,13 +2551,15 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
 
 // ---- kqueue ----------------------------------------------------------------------------------
 // A kqueue fd's knotes, checked as select's fds are: on each kevent wait, every 10 ms (a signal ends the wait).
-// Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, and EVFILT_TIMER.
-// Others are kept and never fire, as before (securityd's audit pipe monitor, vnode watches). EV_CLEAR fires on a
+// Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, EVFILT_TIMER, and
+// EVFILT_VNODE on files and folders (vnwatch.c; libuv's fs.watch). EVFILT_USER here, EVFILT_PROC and EVFILT_SIGNAL are
+// kept and never fire, as before, and so do vnode watches of anything else (securityd's audit pipe monitor). EV_CLEAR fires on a
 // change (not ready -> ready, or a new amount of data); EV_ONESHOT and EV_DISPATCH as XNU. libdispatch's own
 // kevents (kevent_qos on the workq) are workq.c's.
 #define EVFILT_READ_  (-1)
 #define EVFILT_WRITE_ (-2)
 #define EVFILT_TIMER_ (-7)
+#define EVFILT_VNODE_ (-4)
 #define EV_ADD 0x1
 #define EV_DELETE 0x2
 #define EV_ENABLE 0x4
@@ -2568,6 +2574,7 @@ typedef struct {
     uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; uint64_t ext[2];
     int off, armed; int64_t last;            // disabled; EV_CLEAR: fired since it was last not ready, and with what
     ULONGLONG due, period;                   // EVFILT_TIMER, in ms
+    vnw *vw; uint32_t notes;                 // EVFILT_VNODE: its watch (NULL: nothing can happen), what happened of what was asked
 } knote_t;
 struct kqueue_s { SRWLOCK l; LONG refs; int n, cap; knote_t *k; };
 static kqueue_t *kq_get(fdent *e) {
@@ -2576,7 +2583,10 @@ static kqueue_t *kq_get(fdent *e) {
 }
 void bsd_kq_retain(kqueue_t *q) { if (q) InterlockedIncrement(&q->refs); }
 void bsd_kq_release(kqueue_t *q) {
-    if (q && InterlockedDecrement(&q->refs) == 0) { free(q->k); free(q); }
+    if (q && InterlockedDecrement(&q->refs) == 0) {
+        for (int i = 0; i < q->n; i++) vnw_free(q->k[i].vw);
+        free(q->k); free(q);
+    }
 }
 
 // Is the knote's fd ready (1), and its data and EOF
@@ -2621,20 +2631,35 @@ int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof) {
     }
 }
 
+static void kn_drop(kqueue_t *q, int i) { vnw_free(q->k[i].vw); q->k[i] = q->k[--q->n]; }
+// EVFILT_VNODE: gathers what happened; 0 if the fd was closed (the knote goes, as XNU)
+static int kn_vnode(knote_t *k) {
+    int closed = 0;
+    if (k->vw) k->notes |= vnw_take(k->vw, &closed) & k->fflags;
+    return !closed;
+}
+
 static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
     knote_t in; memset(&in, 0, sizeof in);
     in.ident = *(const uint64_t *)c; in.filter = *(const int16_t *)(c + 8); in.flags = *(const uint16_t *)(c + 10);
     in.fflags = *(const uint32_t *)(c + 12); in.data = *(const int64_t *)(c + 16); in.udata = *(const uint64_t *)(c + 24);
     int i;
     for (i = 0; i < q->n; i++) if (q->k[i].ident == in.ident && q->k[i].filter == in.filter) break;
+    if (i < q->n && in.filter == EVFILT_VNODE_ && !kn_vnode(&q->k[i])) { kn_drop(q, i); i = q->n; }   // an earlier fd's
     if (in.flags & EV_DELETE) {
         if (i == q->n) return D_ENOENT;
-        q->k[i] = q->k[--q->n];
+        kn_drop(q, i);
         return 0;
     }
     if ((in.filter == EVFILT_READ_ || in.filter == EVFILT_WRITE_) && !fd_get((int64_t)in.ident)) return D_EBADF;
-    if (i == q->n) {
+    int had = i < q->n;
+    if (!had) {
         if (!(in.flags & EV_ADD)) return D_ENOENT;
+        if (in.filter == EVFILT_VNODE_) {
+            int ve = 0;
+            in.vw = vnw_add((int64_t)in.ident, &ve);
+            if (ve) return ve;
+        }
         if (q->n == q->cap) { q->cap = q->cap ? q->cap * 2 : 8; q->k = realloc(q->k, q->cap * sizeof *q->k); }
         q->n++;
     } else if (!(in.flags & EV_ADD)) {                     // EV_ENABLE / EV_DISABLE of one that is there
@@ -2643,6 +2668,7 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
         return 0;
     }
     knote_t *k = &q->k[i];
+    if (had) { in.vw = k->vw; in.notes = k->notes & in.fflags; }   // changed: its watch goes on
     *k = in;
     k->armed = 1; k->last = -1;
     k->off = (in.flags & EV_DISABLE) != 0;
@@ -2661,21 +2687,29 @@ static int kq_scan(kqueue_t *q, uint8_t *ev, int nev, int stride) {
     int c = 0;
     for (int i = 0; i < q->n && c < nev; i++) {
         knote_t *k = &q->k[i];
-        if (k->off) continue;
-        if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
-        if (k->filter != EVFILT_TIMER_ && !fd_get((int64_t)k->ident)) { q->k[i--] = q->k[--q->n]; continue; }   // closed: gone, as XNU
-        int64_t data; int eof;
-        if (!kn_ready(k, &data, &eof)) { k->armed = 1; continue; }
-        if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && data == k->last) continue;
-        k->armed = 0; k->last = data;
+        int64_t data = 0; int eof = 0;
+        uint32_t fflags = k->fflags;
+        if (k->filter == EVFILT_VNODE_) {
+            if (!kn_vnode(k)) { kn_drop(q, i--); continue; }
+            if (k->off || !k->notes) continue;
+            fflags = k->notes;
+            if (k->flags & EV_CLEAR) k->notes = 0;         // without it, it stays: the same again next time, as XNU
+        } else {
+            if (k->off) continue;
+            if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
+            if (k->filter != EVFILT_TIMER_ && !fd_get((int64_t)k->ident)) { q->k[i--] = q->k[--q->n]; continue; }   // closed: gone, as XNU
+            if (!kn_ready(k, &data, &eof)) { k->armed = 1; continue; }
+            if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && data == k->last) continue;
+            k->armed = 0; k->last = data;
+        }
         uint8_t *o = ev + (size_t)c * stride;
         memset(o, 0, stride);
         *(uint64_t *)o = k->ident; *(int16_t *)(o + 8) = k->filter;
         *(uint16_t *)(o + 10) = (uint16_t)((k->flags & ~(EV_ADD | EV_ENABLE | EV_RECEIPT)) | (eof ? EV_EOF : 0));
-        *(uint32_t *)(o + 12) = k->fflags; *(int64_t *)(o + 16) = data; *(uint64_t *)(o + 24) = k->udata;
+        *(uint32_t *)(o + 12) = fflags; *(int64_t *)(o + 16) = data; *(uint64_t *)(o + 24) = k->udata;
         if (stride == 48) { *(uint64_t *)(o + 32) = k->ext[0]; *(uint64_t *)(o + 40) = k->ext[1]; }
         c++;
-        if (k->flags & EV_ONESHOT) q->k[i--] = q->k[--q->n];
+        if (k->flags & EV_ONESHOT) kn_drop(q, i--);
         else if (k->flags & EV_DISPATCH) k->off = 1;
     }
     return c;
