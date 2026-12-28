@@ -14,6 +14,7 @@
 #include "mem.h"
 #include <bcrypt.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 
 static void exec_wait_and_exit(HANDLE child) __attribute__((noreturn));   // execve's end (see "after execve")
 
@@ -103,7 +104,7 @@ static void audit_change(uint32_t auid, uint32_t asid) {
 #define GID (UID ? 20u : 0u)
 
 // ---- fd table ------------------------------------------------------------------------
-#define MAX_FDS 256
+// (bsd.h: MAX_FDS)
 static fdent fds[MAX_FDS];
 static SRWLOCK fd_lock = SRWLOCK_INIT;
 static char root[LD_PATH];
@@ -569,8 +570,21 @@ static int errno_from_win(DWORD e) {
     }
 }
 
+// /dev/fd/N, /dev/stdin, /dev/stdout, /dev/stderr: the fd they name, if it is open; else -1
+static int dev_fd(const char *p) {
+    int fd = -1;
+    if (strncmp(p, "/dev/", 5)) return -1;
+    if (!strcmp(p + 5, "stdin")) fd = 0;
+    else if (!strcmp(p + 5, "stdout")) fd = 1;
+    else if (!strcmp(p + 5, "stderr")) fd = 2;
+    else if (!strncmp(p + 5, "fd/", 3) && p[8] >= '0' && p[8] <= '9') fd = atoi(p + 8);
+    return fd >= 0 && fd_get(fd) ? fd : -1;
+}
 static int is_special(const char *p, int *kind) {
+    if (strncmp(p, "/dev/", 5)) return 0;
     if (!strcmp(p, "/dev/null")) { *kind = FD_NULL; return 1; }
+    if (!strcmp(p, "/dev/zero")) { *kind = FD_ZERO; return 1; }
+    if (!strcmp(p, "/dev/random") || !strcmp(p, "/dev/urandom")) { *kind = FD_RANDOM; return 1; }
     if (!strcmp(p, "/dev/fsevents")) { *kind = FD_FSEVENTS; return 1; }   // the file-system event device (see ioctl)
     if (!strcmp(p, "/dev/tty") || !strcmp(p, "/dev/stdin") || !strcmp(p, "/dev/stdout") || !strcmp(p, "/dev/stderr") ||
         !strcmp(p, "/dev/console")) { *kind = FD_CONSOLE; return 1; }
@@ -596,35 +610,46 @@ static int looks_executable(const char *wp) {
     return v == 0xFEEDFACF || v == 0xBEBAFECA || v == 0xBFBAFECA || (m[0] == '#' && m[1] == '!');
 }
 
+static int path_present(const char *wp);
 // BSD file flags (chflags) on NTFS: kept in the stream "<file>:xnuwin.flags" (a u32). FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 // marks the files that have one, so stat reads the stream only for those. dirhelper's rootless_mkdir_nounlink sets
 // SF_NOUNLINK on /var/folders/zz and its user folders, reopens them and fails unless the flag is there.
+// The same stream holds the permissions a file was given (chmod, open's and mkdir's mode) when they aren't what stat
+// would show without it (a folder 755; a program or script 755; any other file 644): its second u32, with bit 31 set.
 #define FLAGS_MARK FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
-static uint32_t ntfs_flags_get(const char *wp) {
-    WCHAR *w = wide_long(wp);
+#define MODE_SET 0x80000000u
+typedef struct { uint32_t flags, mode; } ntfs_meta;
+static WCHAR *meta_stream(const WCHAR *w) {
     size_t l = wcslen(w);
     WCHAR *s = malloc((l + 16) * sizeof *s);
     wcscpy(s, w); wcscat(s, L":xnuwin.flags");
+    return s;
+}
+static ntfs_meta ntfs_meta_get(const char *wp) {
+    WCHAR *w = wide_long(wp), *s = meta_stream(w);
     free(w);
     HANDLE h = CreateFileW(s, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     free(s);
-    uint32_t f = 0; DWORD got = 0;
-    if (h != INVALID_HANDLE_VALUE) { if (!ReadFile(h, &f, 4, &got, NULL) || got != 4) f = 0; CloseHandle(h); }
-    return f;
+    ntfs_meta m = { 0, 0 }; DWORD got = 0;
+    if (h != INVALID_HANDLE_VALUE) { if (!ReadFile(h, &m, sizeof m, &got, NULL) || got < 4) m.flags = 0; if (got < 8) m.mode = 0; CloseHandle(h); }
+    return m;
 }
-static int ntfs_flags_set(const char *wp, uint32_t f) {    // 0 or a Windows error
+static int ntfs_meta_set(const char *wp, ntfs_meta m) {    // 0 or a Windows error
     WCHAR *w = wide_long(wp);
     DWORD a = GetFileAttributesW(w);
     if (a == INVALID_FILE_ATTRIBUTES) { DWORD e = GetLastError(); free(w); return (int)e; }
-    size_t l = wcslen(w);
-    WCHAR *s = malloc((l + 16) * sizeof *s);
-    wcscpy(s, w); wcscat(s, L":xnuwin.flags");
+    WCHAR *s = meta_stream(w);
     DWORD e = 0;
-    if (f) {
-        HANDLE h = CreateFileW(s, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, 0, NULL);
+    if (m.flags || m.mode) {
+        HANDLE h = CreateFileW(s, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL);
         DWORD put = 0;
         if (h == INVALID_HANDLE_VALUE) e = GetLastError();
-        else { if (!WriteFile(h, &f, 4, &put, NULL)) e = GetLastError(); CloseHandle(h); }
+        else {
+            FILETIME keep = { 0xFFFFFFFF, 0xFFFFFFFF };    // the file's dates stay as they are
+            SetFileTime(h, NULL, &keep, &keep);
+            if (!WriteFile(h, &m, sizeof m, &put, NULL)) e = GetLastError();
+            CloseHandle(h);
+        }
         if (!e && !(a & FLAGS_MARK)) SetFileAttributesW(w, (a & ~(DWORD)FILE_ATTRIBUTE_NORMAL) | FLAGS_MARK);
     } else if (a & FLAGS_MARK) {
         DeleteFileW(s);
@@ -633,6 +658,59 @@ static int ntfs_flags_set(const char *wp, uint32_t f) {    // 0 or a Windows err
     }
     free(s); free(w);
     return (int)e;
+}
+static ntfs_meta ntfs_meta_of(const char *wp) {            // read only where the mark is
+    WCHAR *w = wide_long(wp);
+    DWORD a = GetFileAttributesW(w);
+    free(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FLAGS_MARK) ? ntfs_meta_get(wp) : (ntfs_meta){ 0, 0 };
+}
+static int ntfs_flags_set(const char *wp, uint32_t f) {    // 0 or a Windows error
+    ntfs_meta m = ntfs_meta_of(wp);
+    if (m.flags == f) return path_present(wp) ? 0 : ERROR_FILE_NOT_FOUND;
+    m.flags = f;
+    return ntfs_meta_set(wp, m);
+}
+static int ntfs_mode_set(const char *wp, uint32_t mode) {
+    ntfs_meta m = ntfs_meta_of(wp);
+    uint32_t v = MODE_SET | (mode & 07777);
+    if (m.mode == v) return 0;
+    m.mode = v;
+    return ntfs_meta_set(wp, m);
+}
+static int umask_v = 022;
+int bsd_umask_get(void) { return umask_v; }
+void bsd_umask_set(int m) { umask_v = m & 0777; }
+// A new file's or folder's permissions; kept only where stat would show others.
+static void new_mode(const char *wp, int64_t mode, int dir) {
+    uint32_t m = (uint32_t)mode & 07777 & ~(uint32_t)umask_v;
+    if (m != (dir ? 0755u : 0644u)) ntfs_mode_set(wp, m);
+}
+// A file this open made without x permission: one that has become a script or program would show as 755, so its
+// permissions are written down when it is closed (git compares them; a checked-out .py with "#!" is often 644).
+static void made_done(fdent *e) {
+    if (!e->made || !e->path) return;
+    e->made = 0;
+    if (looks_executable(e->path) && !(ntfs_meta_of(e->path).mode & MODE_SET)) ntfs_mode_set(e->path, 0644);
+}
+void bsd_made_done_all(void) { for (int i = 0; i < MAX_FDS; i++) if (fds[i].made) made_done(&fds[i]); }
+
+static FILETIME ts_to_ft(int64_t sec, int64_t nsec) {
+    uint64_t t = (uint64_t)(sec * 10000000 + nsec / 100) + 116444736000000000ull;
+    return (FILETIME){ (DWORD)t, (DWORD)(t >> 32) };
+}
+// Sets a file's dates (NULL: that one stays). Through the fd's own handle when there is one that can: with another,
+// Windows would put the date of the last write back when the fd closes.
+static int set_dates(HANDLE h, const char *wp, const FILETIME *born, const FILETIME *acc, const FILETIME *mod) {   // errno
+    if (h && SetFileTime(h, born, acc, mod)) return 0;
+    WCHAR *w = wide_long(wp);
+    HANDLE o = CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    if (o == INVALID_HANDLE_VALUE) return errno_from_win(GetLastError());
+    BOOL ok = SetFileTime(o, born, acc, mod);
+    DWORD e = GetLastError();
+    CloseHandle(o);
+    return ok ? 0 : errno_from_win(e);
 }
 
 // Extended attributes on NTFS: each one a stream "<file>:xattr.<name>", the name's characters a stream name can't
@@ -732,14 +810,16 @@ static int xa_list(const char *wp, char *buf, uint64_t size, int64_t *val) {   /
 static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *wp, int kind) {
     memset(st, 0, sizeof *st);
     st->st_uid = UID; st->st_gid = GID; st->st_blksize = 4096; st->st_nlink = 1;
-    if (kind == FD_CONSOLE || kind == FD_NULL || kind == FD_FSEVENTS) {
-        st->st_mode = S_IFCHR | 0666; st->st_rdev = kind == FD_NULL ? 0x3000002 : kind == FD_FSEVENTS ? 0x10000000 : 0x4000000; return;
+    if (kind == FD_CONSOLE || kind == FD_NULL || kind == FD_FSEVENTS || kind == FD_ZERO || kind == FD_RANDOM) {
+        st->st_mode = S_IFCHR | 0666; st->st_rdev = kind == FD_ZERO ? 0x3000003 : kind == FD_RANDOM ? 0x11000000 : kind == FD_NULL ? 0x3000002 : kind == FD_FSEVENTS ? 0x10000000 : 0x4000000; return;
     }
     if (kind == FD_PIPE) { st->st_mode = S_IFIFO | 0600; return; }
     if (kind == FD_SOCKET) { st->st_mode = 0140000 | 0666; return; }   // S_IFSOCK
     int dir = fi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-    st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
-    if (fi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) st->st_mode &= ~0222;
+    ntfs_meta meta = wp && (fi->dwFileAttributes & FLAGS_MARK) ? ntfs_meta_get(wp) : (ntfs_meta){ 0, 0 };
+    if (meta.mode & MODE_SET) st->st_mode = (uint16_t)((dir ? S_IFDIR : S_IFREG) | (meta.mode & 07777));
+    else st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
+    if ((fi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) && !dir) st->st_mode &= ~0222;
     extern uint32_t vfs_data_dev(void);                // inside the root: the Data volume's device (vfs.c)
     size_t rl = strlen(root);
     st->st_dev = wp && !_strnicmp(wp, root, rl) && (!wp[rl] || wp[rl] == '\\' || wp[rl] == '/') ? (int32_t)vfs_data_dev()
@@ -756,7 +836,7 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     st->st_mtimespec = ft_to_ts(fi->ftLastWriteTime);
     st->st_ctimespec = st->st_mtimespec;
     st->st_birthtimespec = ft_to_ts(fi->ftCreationTime);
-    if (wp && (fi->dwFileAttributes & FLAGS_MARK)) st->st_flags = ntfs_flags_get(wp);
+    st->st_flags = meta.flags;
 }
 
 // ---- symlinks (sidecars) ------------------------------------------------------------------
@@ -888,6 +968,7 @@ static int lstat_link(const char *mac, d_stat64 *st) {  // 1 = mac is a link (si
 }
 
 static int stat_path_nofollow(const char *mac, d_stat64 *st);
+int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 static int stat_path(const char *mac, d_stat64 *st) {
     char fl[LD_PATH];
     return stat_path_nofollow(follow_links(mac, fl, sizeof fl), st);
@@ -901,6 +982,7 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     int pk = pty_path(mac, &rdev);                         // /dev/ptmx, /dev/ttysNNN (ptsname stats it)
     if (pk < 0) return D_ENOENT;
     if (pk) { fill_stat(st, NULL, NULL, FD_CONSOLE); st->st_mode = 020620; st->st_rdev = rdev; return 0; }
+    if ((kind = dev_fd(mac)) >= 0) { int64_t v = 0; int de = 0; bsd_syscall(339, kind, (int64_t)st, 0, 0, 0, 0, &v, &de); return de; }
     if (is_special(mac, &kind)) { fill_stat(st, NULL, NULL, kind); return 0; }
     char wp[LD_PATH];
     win_path(mac, wp, sizeof wp);
@@ -916,11 +998,35 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     return 0;
 }
 
+// rename(2) as NTFS does it for POSIX: the target may be open (its openers keep the old file) or read-only. Windows 10
+// 1607 and later; 0 where the volume or Windows can't, and MoveFileEx decides.
+static int posix_rename(const WCHAR *from, const WCHAR *to, int replace) {
+    HANDLE h = CreateFileW(from, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    size_t nl = wcslen(to) * sizeof(WCHAR);
+    struct { DWORD flags; HANDLE dir; DWORD len; WCHAR name[1]; } *ri = calloc(1, sizeof *ri + nl);   // FILE_RENAME_INFO
+    ri->flags = (replace ? 1u : 0) | 2u | 0x40u;           // REPLACE_IF_EXISTS, POSIX_SEMANTICS, IGNORE_READONLY_ATTRIBUTE
+    ri->len = (DWORD)nl;
+    memcpy(ri->name, to, nl);
+    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, ri, (DWORD)(sizeof *ri + nl));
+    free(ri);
+    CloseHandle(h);
+    return ok;
+}
+
 // ---- open ---------------------------------------------------------------------------------
-static int64_t do_open(const char *mac, int flags, int *err) {
+static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     int kind, fd;
     char fl[LD_PATH], am[LD_PATH];
     mac = follow_links(mac_abs(mac, am, sizeof am), fl, sizeof fl);
+    int df = dev_fd(mac);                                  // /dev/fd/N, /dev/stdin...: another fd for N's file
+    if (df >= 0) {
+        if ((fd = fd_reserve(0)) < 0) { *err = D_EMFILE; return -1; }
+        fd_copy(&fds[fd], &fds[df]);
+        fds[fd].cloexec = (flags & O_CLOEXEC) != 0;
+        return fd;
+    }
     fd = fd_reserve(0);
     if (fd < 0) { *err = D_EMFILE; return -1; }
     fdent *e = &fds[fd];
@@ -932,7 +1038,7 @@ static int64_t do_open(const char *mac, int flags, int *err) {
         return fd;
     }
     if (is_special(mac, &kind)) {
-        if (kind == FD_NULL || kind == FD_FSEVENTS) e->h = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+        if (kind != FD_CONSOLE) e->h = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
         else e->h = CreateFileA((flags & O_ACCMODE) ? "CONOUT$" : "CONIN$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
         e->kind = kind;
         return fd;
@@ -945,10 +1051,13 @@ static int64_t do_open(const char *mac, int flags, int *err) {
     if ((flags & O_DIRECTORY) && !is_dir) { free(w); fd_unreserve(e); *err = attrs == INVALID_FILE_ATTRIBUTES ? D_ENOENT : D_ENOTDIR; return -1; }
     DWORD access = is_dir ? GENERIC_READ : ((flags & O_ACCMODE) == 0 ? GENERIC_READ : (flags & O_ACCMODE) == 1 ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE);
     if ((flags & O_ACCMODE) && is_dir) { free(w); fd_unreserve(e); *err = D_EISDIR; return -1; }
-    DWORD disp = (flags & O_CREAT) ? ((flags & O_EXCL) ? CREATE_NEW : (flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS)
-                                   : ((flags & O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING);
+    // O_TRUNC empties the file after opening it: CREATE_ALWAYS would drop its streams (its permissions, xattrs) too
+    DWORD disp = (flags & O_CREAT) ? ((flags & O_EXCL) ? CREATE_NEW : OPEN_ALWAYS) : OPEN_EXISTING;
+    if ((flags & O_TRUNC) && !is_dir && !(access & GENERIC_WRITE)) access |= GENERIC_WRITE;
     e->h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp,
                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    int made = e->h != INVALID_HANDLE_VALUE && (flags & O_CREAT) && (disp == CREATE_NEW || GetLastError() != ERROR_ALREADY_EXISTS);
+    if (e->h != INVALID_HANDLE_VALUE && (flags & O_TRUNC) && !is_dir && !made) SetEndOfFile(e->h);
     free(w);
     if (e->h == INVALID_HANDLE_VALUE) { fd_unreserve(e); *err = errno_from_win(GetLastError()); return -1; }
     e->kind = is_dir ? FD_DIR : FD_FILE;
@@ -957,6 +1066,10 @@ static int64_t do_open(const char *mac, int flags, int *err) {
     char full[LD_PATH];
     DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
     e->path = _strdup(fn && fn < sizeof full ? full : wp);
+    if (made) {
+        new_mode(e->path, mode, 0);
+        e->made = !(mode & ~(int64_t)umask_v & 0111);
+    }
     return fd;
 }
 
@@ -1042,6 +1155,7 @@ static int fcntl_lock(fdent *e, int cmd, uint8_t *fl, int *err) {
 }
 
 static void fd_close(fdent *e) {
+    if (e->made) made_done(e);
     locks_on_close(e);
     if (e->kind == FD_VFS) { vfs_release(e->vn); e->h = NULL; }
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
@@ -2057,6 +2171,53 @@ static int read_link(const char *mac, char *buf, size_t n, int64_t *len) {
 // (--sig), and takes over our signal mailbox; we stop taking signals.
 extern void xnuwin_child_cmdline(char *out, size_t n);
 
+// The new process's command line, built from its arguments. Windows takes 32767 characters and reads them in its own
+// code page; more, or anything not ASCII, goes through a file (--args-from), which main() reads.
+typedef struct { char *p; size_t n, cap; } arglist;
+static void quote_arg(char *out, size_t n, const char *a);
+static void arg_add(arglist *l, const char *a) {
+    size_t k = strlen(a) + 1;
+    if (l->n + k > l->cap) { l->cap = (l->n + k) * 2 + 4096; l->p = realloc(l->p, l->cap); }
+    memcpy(l->p + l->n, a, k); l->n += k;
+}
+static void arg_opt(arglist *l, const char *opt, const char *a) { arg_add(l, opt); arg_add(l, a); }
+static char *arg_cmdline(arglist *l, char *argfile) {      // argfile: MAX_PATH, "" when none was made
+    size_t cap = 2 * l->n + 65536;
+    char *cmd = malloc(cap);
+    int ascii = 1;
+    argfile[0] = 0;
+    for (size_t i = 0; i < l->n; i++) if ((unsigned char)l->p[i] >= 128) { ascii = 0; break; }
+    xnuwin_child_cmdline(cmd, cap);
+    size_t base = strlen(cmd), o = base;
+    if (ascii && l->n < 30000)
+        for (char *a = l->p; a < l->p + l->n; a += strlen(a) + 1) { quote_arg(cmd + o, cap - o, a); o += strlen(cmd + o); }
+    if (!ascii || l->n >= 30000 || o > 32000) {
+        char tmp[MAX_PATH]; DWORD w;
+        GetTempPathA(MAX_PATH, tmp);
+        GetTempFileNameA(tmp, "xna", 0, argfile);
+        HANDLE f = CreateFileA(argfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+        WriteFile(f, l->p, (DWORD)l->n, &w, NULL);
+        CloseHandle(f);
+        strcpy(cmd + base, " --args-from");
+        quote_arg(cmd, cap, argfile);
+    }
+    free(l->p);
+    return cmd;
+}
+// fd i of the new image: our fd src, described (bsd_exec_fd). For fds above 2 a handle of its own, which it inherits.
+static int fd_spec_needed(int i, const fdent *e) {         // stdio: Windows hands it over, and kind_of tells these
+    return i > 2 || !(e->kind == FD_FILE || e->kind == FD_PIPE || e->kind == FD_NULL || e->kind == FD_CONSOLE) || (e->flags & (O_APPEND | O_NONBLOCK));
+}
+static void fd_spec(arglist *l, int i, fdent *e, HANDLE h) {
+    char spec[LD_PATH + 160];
+    snprintf(spec, sizeof spec, "%d:%d:%d:%d:%d:%d:%llu:%llu:%llu:%s", i, e->kind, e->flags & ~O_CLOEXEC, e->sfam, e->stype, e->connected,
+             (unsigned long long)(e->kind == FD_VFS ? vfs_pos(e->vn) : e->dir_pos), (unsigned long long)e->ofd, (unsigned long long)h, e->mac_path ? e->mac_path : "");
+    arg_opt(l, "--fd", spec);
+}
+static int fd_passes(const fdent *e) {                     // kqueues and NECP clients are the old image's own
+    return e->kind != FD_FREE && e->kind != FD_KQUEUE && e->kind != FD_NECP && e->h && e->h != INVALID_HANDLE_VALUE;
+}
+
 static void quote_arg(char *out, size_t n, const char *a) {   // Windows command-line quoting
     size_t o = strlen(out);
     if (o + 4 >= n) return;
@@ -2146,36 +2307,30 @@ static int do_execve(const char *path, char *const *argv, char *const *envp) {
     HANDLE ef = CreateFileA(envfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
     for (int i = 0; envp && envp[i]; i++) { DWORD w; WriteFile(ef, envp[i], (DWORD)strlen(envp[i]) + 1, &w, NULL); }
     CloseHandle(ef);
-    size_t cap = 65536;
-    char *cmd = malloc(cap);
-    xnuwin_child_cmdline(cmd, cap);
-    strcat(cmd, " --envfile"); quote_arg(cmd, cap, envfile);
-    strcat(cmd, " --exec-path"); quote_arg(cmd, cap, path);
-    strcat(cmd, " --argv0"); quote_arg(cmd, cap, argv && argv[0] ? argv[0] : path);
-    char ss[96];
+    arglist al = { 0 };
+    arg_opt(&al, "--envfile", envfile);
+    arg_opt(&al, "--exec-path", path);
+    arg_opt(&al, "--argv0", argv && argv[0] ? argv[0] : path);
+    char ss[96], argfile[MAX_PATH];
     sig_exec_state(ss, sizeof ss);
-    strcat(cmd, " --sig"); quote_arg(cmd, cap, ss);
-    for (int i = 0; i < 3; i++)                            // stdio that is a mounted file: a section, not a file
-        if (fds[i].kind == FD_VFS && fds[i].h) {
-            char spec[LD_PATH + 64];
-            snprintf(spec, sizeof spec, "%d:%llu:%s", i, (unsigned long long)vfs_pos(fds[i].vn), fds[i].mac_path ? fds[i].mac_path : "");
-            strcat(cmd, " --vfs-fd"); quote_arg(cmd, cap, spec);
-        } else if (IS_PTY(&fds[i]) && fds[i].mac_path) {      // stdio that is a pty: its handle is the pty's section
-            char spec[96];
-            snprintf(spec, sizeof spec, "%d:%d:%d:%s", i, fds[i].kind, fds[i].flags, fds[i].mac_path);
-            strcat(cmd, " --pty-fd"); quote_arg(cmd, cap, spec);
-        }
-    quote_arg(cmd, cap, wp);
-    for (int i = 1; argv && argv[i]; i++) quote_arg(cmd, cap, argv[i]);
-
+    arg_opt(&al, "--sig", ss);
     AcquireSRWLockExclusive(&spawn_lock);
     fds_noinherit();
+    for (int i = 0; i < MAX_FDS; i++) {
+        fdent *e = &fds[i];
+        if (!fd_passes(e) || e->cloexec || !fd_spec_needed(i, e)) continue;
+        if (i > 2) SetHandleInformation(e->h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        fd_spec(&al, i, e, e->h);
+    }
+    arg_add(&al, wp);
+    for (int i = 1; argv && argv[i]; i++) arg_add(&al, argv[i]);
+    char *cmd = arg_cmdline(&al, argfile);
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
     HANDLE *std[3] = { &si.hStdInput, &si.hStdOutput, &si.hStdError };
     for (int i = 0; i < 3; i++) {
-        HANDLE h = fds[i].kind != FD_FREE ? fds[i].h : NULL;
+        HANDLE h = fds[i].kind != FD_FREE && !fds[i].cloexec ? fds[i].h : NULL;
         if (h) SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         *std[i] = h;
     }
@@ -2184,7 +2339,7 @@ static int do_execve(const char *path, char *const *argv, char *const *envp) {
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     ReleaseSRWLockExclusive(&spawn_lock);
     free(cmd);
-    if (!ok) { DeleteFileA(envfile); return D_ENOENT; }
+    if (!ok) { DeleteFileA(envfile); if (argfile[0]) DeleteFileA(argfile); return D_ENOENT; }
     CloseHandle(pi.hThread);
     fds_close_all();
     exec_wait_and_exit(pi.hProcess);
@@ -2236,7 +2391,7 @@ static void exec_wait_and_exit(HANDLE child) {
 // ours (wait4, SIGCHLD). What posix_spawn describes (XNU's struct _posix_spawn_args_desc):
 //   - attributes: signal mask and defaults, process group, new session, SETEXEC (an execve)
 //   - file actions: open / close / dup2 / inherit / chdir, applied to what the child gets; it gets
-//     its fds 0-2 (as with execve), and the others are not carried across yet
+//     every fd without close-on-exec (as with execve)
 //   - port actions: its special ports (launchd gives each job its bootstrap port) and registered
 //     ports, set up by xnuwin-server before the child runs (OP_TASK_INHERIT)
 //   - credentials (posix_cred_info): the child's uid
@@ -2277,10 +2432,10 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     uint16_t flags = attr ? *(const uint16_t *)attr : 0;
 
     // the child's fds as the file actions leave them (a Windows handle each; NULL: closed)
-    HANDLE map[MAX_FDS];
+    int map[MAX_FDS];                  // our fd that becomes the child's fd i, or -1
     int temp[16], ntemp = 0;           // fds we open here for it, closed once it runs
     for (int i = 0; i < MAX_FDS; i++)
-        map[i] = fds[i].kind != FD_FREE && !fds[i].cloexec && !(flags & PSA_CLOEXEC_DEFAULT) ? fds[i].h : NULL;
+        map[i] = fds[i].kind != FD_FREE && !fds[i].cloexec && !(flags & PSA_CLOEXEC_DEFAULT) ? i : -1;
     char cwd[LD_PATH] = "";
     if (fa && fa_size >= 8) {
         int cnt = *(const int32_t *)(fa + 4);
@@ -2294,16 +2449,16 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
                 bsd_syscall(5, (int64_t)(a + 14), *(const int32_t *)(a + 8), *(const uint16_t *)(a + 12), 0, 0, 0, &v, &e2);
                 if (e2) return e2;
                 if (ntemp < 16) temp[ntemp++] = (int)v;
-                if (fd >= 0 && fd < MAX_FDS) map[fd] = fds[v].h;
+                if (fd >= 0 && fd < MAX_FDS) map[fd] = (int)v;
                 break;
             }
-            case 1: if (fd >= 0 && fd < MAX_FDS) map[fd] = NULL; break;   // PSFA_CLOSE
+            case 1: if (fd >= 0 && fd < MAX_FDS) map[fd] = -1; break;   // PSFA_CLOSE
             case 2: {                  // PSFA_DUP2 {fd, newfd}
                 int nfd = *(const int32_t *)(a + 8);
-                if (fd >= 0 && fd < MAX_FDS && nfd >= 0 && nfd < MAX_FDS) map[nfd] = map[fd] ? map[fd] : fds[fd].h;
+                if (fd >= 0 && fd < MAX_FDS && nfd >= 0 && nfd < MAX_FDS) map[nfd] = map[fd] >= 0 ? map[fd] : fds[fd].kind != FD_FREE ? fd : -1;
                 break;
             }
-            case 3: if (fd >= 0 && fd < MAX_FDS && fds[fd].kind != FD_FREE) map[fd] = fds[fd].h; break;   // PSFA_INHERIT
+            case 3: if (fd >= 0 && fd < MAX_FDS && fds[fd].kind != FD_FREE) map[fd] = fd; break;   // PSFA_INHERIT
             case 5: {                  // PSFA_CHDIR {path}
                 char ab[LD_PATH];
                 win_path(mac_abs((const char *)(a + 4), ab, sizeof ab), cwd, sizeof cwd);
@@ -2320,7 +2475,7 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     HANDLE ef = CreateFileA(envfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
     for (int i = 0; envp && envp[i]; i++) { DWORD w; WriteFile(ef, envp[i], (DWORD)strlen(envp[i]) + 1, &w, NULL); }
     CloseHandle(ef);
-    char ss[96];
+    char ss[96], argfile[MAX_PATH];
     unsigned ign = 0, mask = 0; long cpid = 0, pgid = 0; unsigned long ppid = 0;
     sig_exec_state(ss, sizeof ss);
     sscanf(ss, "%u,%u,%ld,%ld,%lu", &ign, &mask, &cpid, &pgid, &ppid);
@@ -2330,26 +2485,8 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     else if (attr && (flags & PSA_SETPGROUP)) pgid = *(const int32_t *)(attr + 12);   // 0: its own
     // a new process: a pid of its own (0), its parent us. SETEXEC is an execve: our pid and parent
     // (xpcproxy becomes the daemon, and launchd knows the daemon by the pid it spawned)
-    if (flags & PSA_SETEXEC) snprintf(ss, sizeof ss, "%u,%u,%ld,%ld,%lu", ign, mask, cpid, pgid, ppid);
-    else snprintf(ss, sizeof ss, "%u,%u,0,%ld,%lu", ign, mask, pgid, (unsigned long)xnuwin_pid);
-    size_t cap = 65536;
-    char *cmd = malloc(cap);
-    xnuwin_child_cmdline(cmd, cap);
-    strcat(cmd, " --envfile"); quote_arg(cmd, cap, envfile);
-    strcat(cmd, " --exec-path"); quote_arg(cmd, cap, path);
-    strcat(cmd, " --argv0"); quote_arg(cmd, cap, argv && argv[0] ? argv[0] : path);
-    strcat(cmd, " --sig"); quote_arg(cmd, cap, ss);
-    for (int i = 0; i < 3; i++)                            // stdio that is a pty (its handle is the pty's section)
-        for (int k = 0; map[i] && k < MAX_FDS; k++)
-            if (fds[k].h == map[i] && IS_PTY(&fds[k]) && fds[k].mac_path) {
-                char spec[96];
-                snprintf(spec, sizeof spec, "%d:%d:%d:%s", i, fds[k].kind, fds[k].flags, fds[k].mac_path);
-                strcat(cmd, " --pty-fd"); quote_arg(cmd, cap, spec);
-                break;
-            }
-    quote_arg(cmd, cap, wp);
-    for (int i = 1; argv && argv[i]; i++) quote_arg(cmd, cap, argv[i]);
-
+    if (flags & PSA_SETEXEC) snprintf(ss, sizeof ss, "%u,%u,%ld,%ld,%lu,%d", ign, mask, cpid, pgid, ppid, umask_v);
+    else snprintf(ss, sizeof ss, "%u,%u,0,%ld,%lu,%d", ign, mask, pgid, (unsigned long)xnuwin_pid, umask_v);
     // its uid and login name (posix_cred_info: u32 flags, uid, gid, ngroups, groups[16], gmuid, login[256] at 84;
     // POSIX_SPAWN_POSIX_CRED_UID 0x10000, _LOGIN 0x80000, which posix_spawnattr_set_uid_np / _set_login_np set),
     // in its Windows environment. (Bit 1 was taken for the uid before; still accepted.)
@@ -2378,7 +2515,8 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     // debugging: XNUWIN_SPAWN_STDERR=1, its stderr is ours; =<folder>, a file there per child
     HANDLE spawn_log = NULL;
     const char *sl = getenv("XNUWIN_SPAWN_STDERR");
-    if (sl && !strcmp(sl, "1")) map[2] = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE err_h = NULL;
+    if (sl && !strcmp(sl, "1")) err_h = GetStdHandle(STD_ERROR_HANDLE);
     else if (sl && *sl) {
         static volatile LONG nspawn;
         const char *base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
@@ -2387,7 +2525,7 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
                  base, argv && argv[1] ? "-" : "", argv && argv[1] ? (strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1]) : "");
         SECURITY_ATTRIBUTES lsa = { sizeof lsa, NULL, TRUE };
         spawn_log = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &lsa, CREATE_ALWAYS, 0, NULL);
-        if (spawn_log != INVALID_HANDLE_VALUE) map[2] = spawn_log; else spawn_log = NULL;
+        if (spawn_log != INVALID_HANDLE_VALUE) err_h = spawn_log; else spawn_log = NULL;
     }
     AcquireSRWLockExclusive(&spawn_lock);
     fds_noinherit();
@@ -2395,18 +2533,35 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
     HANDLE *std[3] = { &si.hStdInput, &si.hStdOutput, &si.hStdError };
-    for (int i = 0; i < 3; i++) {
-        if (map[i]) SetHandleInformation(map[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        *std[i] = map[i];
+    arglist al = { 0 };
+    arg_opt(&al, "--envfile", envfile);
+    arg_opt(&al, "--exec-path", path);
+    arg_opt(&al, "--argv0", argv && argv[0] ? argv[0] : path);
+    arg_opt(&al, "--sig", ss);
+    static HANDLE dups[MAX_FDS];       // (under spawn_lock) the child's own handles for its fds above 2: two of them may be one of ours
+    int ndups = 0;
+    for (int i = 0; i < MAX_FDS; i++) {
+        fdent *e = map[i] >= 0 ? &fds[map[i]] : NULL;
+        if (i == 2 && err_h) { SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); *std[2] = err_h; continue; }
+        if (!e || !fd_passes(e)) continue;
+        HANDLE h = e->h;
+        if (i <= 2) { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); *std[i] = h; }
+        else if (DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &h, 0, TRUE, DUPLICATE_SAME_ACCESS)) dups[ndups++] = h;
+        else continue;
+        if (fd_spec_needed(i, e)) fd_spec(&al, i, e, h);
     }
+    arg_add(&al, wp);
+    for (int i = 1; argv && argv[i]; i++) arg_add(&al, argv[i]);
+    char *cmd = arg_cmdline(&al, argfile);
     fflush(stdout); fflush(stderr);
     if (flags & PSA_SETEXEC) sig_exec_handoff();
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, wenv, cwd[0] ? cwd : NULL, &si, &pi);
+    for (int i = 0; i < ndups; i++) CloseHandle(dups[i]);
     ReleaseSRWLockExclusive(&spawn_lock);
     free(cmd); free(wenv);
     if (spawn_log) CloseHandle(spawn_log);
     for (int i = 0; i < ntemp; i++) fd_close(&fds[temp[i]]);
-    if (!ok) { DeleteFileA(envfile); return D_ENOENT; }
+    if (!ok) { DeleteFileA(envfile); if (argfile[0]) DeleteFileA(argfile); return D_ENOENT; }
 
     // its Mach ports, before it runs: port actions {type, mask, new_port, behavior, flavor, which} (24 bytes)
     uint32_t pairs[64]; int np = 0;
@@ -2767,6 +2922,12 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         mem_prepare((uint64_t)a2, (uint64_t)a3, 1);        // Windows writes it: lazy pages, the shared cache's data (mem.c)
         if (e->kind == FD_DIR) { *err = D_EISDIR; return 1; }
         if (e->kind == FD_NULL) return 1;
+        if (e->kind == FD_ZERO) { memset((void *)a2, 0, (size_t)a3); *val = a3; return 1; }
+        if (e->kind == FD_RANDOM) {
+            for (uint64_t o = 0; o < (uint64_t)a3; o += 1u << 20)
+                BCryptGenRandom(NULL, (PUCHAR)a2 + o, (ULONG)((uint64_t)a3 - o < 1u << 20 ? (uint64_t)a3 - o : 1u << 20), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+            *val = a3; return 1;
+        }
         DWORD got = 0;
         OVERLAPPED o, *po = NULL;
         if (n == 153 || n == 414) { memset(&o, 0, sizeof o); o.Offset = (DWORD)a4; o.OffsetHigh = (DWORD)((uint64_t)a4 >> 32); po = &o; }
@@ -2795,7 +2956,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 4: case 397: case 154: case 415: {               // write, write_nocancel, pwrite, pwrite_nocancel
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
         mem_prepare((uint64_t)a2, (uint64_t)a3, 0);        // Windows reads it: untouched lazy pages fail (mem.c)
-        if (e->kind == FD_NULL) { *val = a3; return 1; }
+        if (e->kind == FD_NULL || e->kind == FD_ZERO || e->kind == FD_RANDOM) { *val = a3; return 1; }
         if (IS_PTY(e)) { int64_t r = pty_write(e, (const uint8_t *)a2, (size_t)a3, err); if (r >= 0) *val = r; return 1; }
         if (e->kind == FD_SOCKET) {
             if (n == 154 || n == 415) { *err = D_ESPIPE; return 1; }
@@ -2820,7 +2981,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         const char *path = (const char *)(n >= 463 ? a2 : a1);
         int flags = (int)(n >= 463 ? a3 : a2);
         if (n >= 463 && !(path = at_path(a1, path, ab, sizeof ab))) { *err = D_EBADF; return 1; }
-        *val = do_open(path, flags, err);
+        *val = do_open(path, flags, (flags & O_CREAT) ? (n >= 463 ? a4 : a3) : 0666, err);
         return 1;
     }
     case 6: case 399:                                      // close
@@ -2864,6 +3025,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         d_stat64 st;
         int r = stat_path(path, &st);
         if (r) *err = r;
+        else if (((n == 466 ? a3 : a2) & 1) && (st.st_mode & 0170000) == S_IFREG && !(st.st_mode & 0111)) *err = D_EACCES;   // X_OK
         return 1;
     }
     case 338: case 340: {                                  // stat64, lstat64
@@ -2883,6 +3045,9 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (r) *err = r;
         return 1;
     }
+    case 343:                                              // fstat64_extended(fd, buf, acl, acl_size): copyfile's (cp, install, ditto)
+        if (a4) *(uint64_t *)a4 = 0;                       // no ACLs
+        /* fall through */
     case 339: {                                            // fstat64
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
         BY_HANDLE_FILE_INFORMATION fi;
@@ -3080,7 +3245,9 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 47: case 43: *val = GID; return 1;                // getgid, getegid
     case 39: { extern DWORD xnuwin_ppid(void); *val = xnuwin_ppid(); return 1; }   // getppid (1 = launchd)
     case 327: *val = 0; return 1;                          // issetugid
-    case 60: *val = 022; return 1;                         // umask
+    case 278: case 60: *val = umask_v; bsd_umask_set((int)a1); return 1;   // umask_extended, umask
+    case 277: return bsd_syscall(5, a1, a2, (int32_t)a5 == -1 ? 0666 : a5, 0, 0, 0, val, err);    // open_extended(path, flags, uid, gid, mode, acl)
+    case 292: return bsd_syscall(136, a1, (int32_t)a4 == -1 ? 0777 : a4, 0, 0, 0, 0, val, err);   // mkdir_extended(path, uid, gid, mode, acl)
     case 79: if (a1 > 0 && a2) ((uint32_t *)a2)[0] = GID; *val = 1; return 1;   // getgroups
     // process groups: this process's own is kept (and passed on by fork and execve); others' are not known
     case 81: *val = xnuwin_pgid; return 1;                 // getpgrp
@@ -3129,7 +3296,8 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         uint64_t *rl = (uint64_t *)a2;
         uint64_t inf = 0x7fffffffffffffffull;
         rl[0] = rl[1] = inf;
-        if (a1 == 8) { rl[0] = 256; rl[1] = inf; }         // RLIMIT_NOFILE
+        a1 &= 0xfff;                                       // (_RLIMIT_POSIX_FLAG)
+        if (a1 == 8) { rl[0] = rl[1] = MAX_FDS; }          // RLIMIT_NOFILE
         if (a1 == 3) {                                     // RLIMIT_STACK: the real main-thread stack
             uint64_t top, size;
             main_stack(&top, &size);
@@ -3323,6 +3491,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         win_path(p, wp, sizeof wp);
         WCHAR *w = wide_long(wp);
         if (!CreateDirectoryW(w, NULL)) *err = errno_from_win(GetLastError());
+        else new_mode(wp, n == 475 ? a3 : a2, 1);
         free(w);
         return 1;
     }
@@ -3344,7 +3513,8 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             ok = DeleteFileW(w); le = GetLastError();
         }
         free(w);
-        if (!ok) *err = (!dir && path_present(wp) && le == ERROR_ACCESS_DENIED) ? D_EPERM : errno_from_win(le);
+        if (ok) { }
+        else *err = (!dir && path_present(wp) && le == ERROR_ACCESS_DENIED) ? D_EPERM : errno_from_win(le);
         return 1;
     }
     case 128: case 465: case 488: {                        // rename / renameat(ffd, from, tfd, to) / renameatx_np(..., flags)
@@ -3355,11 +3525,31 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (!from || !to) { *err = D_EBADF; return 1; }
         from = real_parent(from, r1, sizeof r1); to = real_parent(to, r2, sizeof r2);
         win_path(from, w1, LD_PATH); win_path(to, w2, LD_PATH);
-        if (is_link(from)) { strcat(w1, LINK_SUFFIX); strcat(w2, LINK_SUFFIX); }
+        int lnk = is_link(from);
+        char old[LD_PATH + 16];                            // what the target's name also held: the file, or the link
+        snprintf(old, sizeof old, lnk ? "%s" : "%s" LINK_SUFFIX, w2);
+        if (lnk) { strcat(w1, LINK_SUFFIX); strcat(w2, LINK_SUFFIX); }
         WCHAR *x = wide_long(w1), *y = wide_long(w2);
+        if (n == 488 && (a5 & 0x2)) {                      // RENAME_SWAP: through a third name
+            WCHAR *t = malloc((wcslen(x) + 32) * sizeof *t);
+            swprintf(t, wcslen(x) + 32, L"%ls.xnuwin-%lx", x, GetCurrentThreadId());
+            if (!MoveFileExW(x, t, 0)) *err = errno_from_win(GetLastError());
+            else if (!MoveFileExW(y, x, 0)) { *err = errno_from_win(GetLastError()); MoveFileExW(t, x, 0); }
+            else if (!MoveFileExW(t, y, 0)) *err = errno_from_win(GetLastError());
+            free(t); free(x); free(y);
+            return 1;
+        }
         DWORD fl = MOVEFILE_REPLACE_EXISTING;
         if (n == 488 && (a5 & 0x4)) fl = 0;                // RENAME_EXCL
-        if (!MoveFileExW(x, y, fl)) *err = errno_from_win(GetLastError());
+        if (n == 488 && (a5 & 0x4) && path_present(old)) *err = D_EEXIST;
+        else if (!posix_rename(x, y, fl != 0) && !MoveFileExW(x, y, fl)) {
+            DWORD le = GetLastError();
+            // over an empty folder, as rename(2) may
+            if (le == ERROR_ACCESS_DENIED && fl && (GetFileAttributesW(x) & FILE_ATTRIBUTE_DIRECTORY) && RemoveDirectoryW(y) && MoveFileExW(x, y, 0)) le = 0;
+            if (le) *err = le == ERROR_ACCESS_DENIED && fl && (GetFileAttributesW(y) & FILE_ATTRIBUTE_DIRECTORY) && GetFileAttributesW(y) != INVALID_FILE_ATTRIBUTES
+                               ? ((GetFileAttributesW(x) & FILE_ATTRIBUTE_DIRECTORY) ? 66 : D_EISDIR) : errno_from_win(le);
+        }
+        if (!*err && path_present(old)) { WCHAR *o = wide_long(old); DeleteFileW(o); free(o); }
         free(x); free(y);
         return 1;
     }
@@ -3774,10 +3964,133 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         *val = v[a2];
         return 1;
     }
-    case 15: case 124: case 467:                           // chmod / fchmod / fchmodat: accepted (no POSIX modes on NTFS)
-    case 16: case 123: case 364: case 468:                 // chown / fchown / lchown / fchownat: one user anyway
-    case 138: case 139:                                    // utimes / futimes: accepted for now
+    case 282: case 283: {                                  // chmod_extended(path, uid, gid, mode, acl) / fchmod_extended(fd, ...)
+        const uint32_t *fs = (const uint32_t *)a5;         // struct kauth_filesec: its ACL's entry count at 36
+        if (a5 && a5 != 1 && fs[9] && fs[9] != 0xFFFFFFFFu) { *err = 45; return 1; }   // ENOTSUP: no ACLs here (1: remove them)
+        if ((int32_t)a4 == -1) return 1;                   // the mode stays
+        return bsd_syscall(n == 282 ? 15 : 124, a1, a4, 0, 0, 0, 0, val, err);
+    }
+    case 15: case 124: case 467: {                         // chmod(path, mode) / fchmod(fd, mode) / fchmodat(fd, path, mode, flag)
+        char ab[LD_PATH], fl[LD_PATH], wp[LD_PATH];
+        const char *w = NULL;
+        if (n == 124) {
+            if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+            if ((e->kind != FD_FILE && e->kind != FD_DIR) || !e->path) return 1;
+            w = e->path; e->made = 0;
+        } else {
+            const char *p = n == 467 ? at_path(a1, (const char *)a2, ab, sizeof ab) : (const char *)a1;
+            int k;
+            if (!p) { *err = D_EBADF; return 1; }
+            if (is_special(p, &k) || !strncmp(p, "/dev/", 5)) return 1;
+            if (n == 467 && (a4 & 0x20) && is_link(p)) return 1;
+            win_path(follow_links(p, fl, sizeof fl), wp, sizeof wp);
+            if (!path_present(wp)) { *err = D_ENOENT; return 1; }
+            w = wp;
+        }
+        int we = ntfs_mode_set(w, (uint32_t)(n == 467 ? a3 : a2));
+        if (we && we != ERROR_ACCESS_DENIED) *err = errno_from_win((DWORD)we);
         return 1;
+    }
+    case 16: case 123: case 364: case 468:                 // chown / fchown / lchown / fchownat: one user anyway
+        return 1;
+    case 138: case 139: {                                  // utimes(path, timeval[2]) / futimes(fd, ...); NULL: now
+        char fl[LD_PATH], wp[LD_PATH];
+        HANDLE h = NULL;
+        if (n == 139) {
+            if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+            if ((e->kind != FD_FILE && e->kind != FD_DIR) || !e->path) return 1;
+            h = e->h; snprintf(wp, sizeof wp, "%s", e->path);
+        } else win_path(follow_links((const char *)a1, fl, sizeof fl), wp, sizeof wp);
+        FILETIME t[2];
+        if (a2) for (int i = 0; i < 2; i++) t[i] = ts_to_ft(((const int64_t *)a2)[2 * i], (int64_t)((const int32_t *)a2)[4 * i + 2] * 1000);
+        else { GetSystemTimeAsFileTime(&t[0]); t[1] = t[0]; }
+        *err = set_dates(h, wp, NULL, &t[0], &t[1]);
+        return 1;
+    }
+    case 221: case 229: case 524: {                        // setattrlist(path, list, buf, size, options) / fsetattrlist(fd, ...) / setattrlistat(dirfd, path, ...)
+        int at = n == 524;                                 //   utimensat, futimens, copyfile, tar and Finder set dates with it
+        const uint32_t *al = (const uint32_t *)(at ? a3 : a2);
+        const uint8_t *p = (const uint8_t *)(at ? a4 : a3), *end = p + (uint64_t)(at ? a5 : a4);
+        uint64_t opts = (uint64_t)(at ? a6 : a5);
+        char ab[LD_PATH], fl[LD_PATH], wp[LD_PATH];
+        HANDLE h = NULL;
+        if (!al || (al[0] & 0xffff) != 5) { *err = D_EINVAL; return 1; }
+        if (n == 229) {
+            if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+            if ((e->kind != FD_FILE && e->kind != FD_DIR) || !e->path) return 1;
+            h = e->h; snprintf(wp, sizeof wp, "%s", e->path);
+        } else {
+            const char *mp = at ? at_path(a1, (const char *)a2, ab, sizeof ab) : (const char *)a1;
+            if (!mp) { *err = D_EBADF; return 1; }
+            if ((opts & 1) && is_link(mp)) return 1;       // FSOPT_NOFOLLOW: a link keeps no dates of its own
+            win_path(follow_links(mp, fl, sizeof fl), wp, sizeof wp);
+            if (!path_present(wp)) { *err = D_ENOENT; return 1; }
+        }
+        FILETIME t[3]; int has[3] = { 0, 0, 0 };           // born, accessed, modified
+        for (int bit = 0; bit < 32; bit++) {
+            uint32_t m = 1u << bit;
+            if (!(al[1] & m)) continue;
+            uint64_t len = m == 0x100 || (m >= 0x8000 && m <= 0x40000) || m == 0x40000000 ? 4 : m == 0x4000 ? 32 : m == 0x400000 ? 8 : 16;
+            if (m < 0x100 || m == 0x80000 || m == 0x100000 || m == 0x200000 || p + len > end) { *err = D_EINVAL; return 1; }
+            if (m == 0x200 || m == 0x400 || m == 0x1000) { // ATTR_CMN_CRTIME, _MODTIME, _ACCTIME
+                int k = m == 0x200 ? 0 : m == 0x1000 ? 1 : 2;
+                t[k] = ts_to_ft(((const int64_t *)p)[0], ((const int64_t *)p)[1]); has[k] = 1;
+            } else if (m == 0x4000) {                      // _FNDRINFO
+                static const uint8_t none[32];
+                if (memcmp(p, none, 32)) xa_set(wp, "com.apple.FinderInfo", p, 32, 0); else xa_remove(wp, "com.apple.FinderInfo");
+            } else if (m == 0x20000) ntfs_mode_set(wp, *(const uint32_t *)p);   // _ACCESSMASK
+            else if (m == 0x40000) ntfs_flags_set(wp, *(const uint32_t *)p);    // _FLAGS
+            p += len;                                      // the others (owner, group, backup and added date...): accepted
+        }
+        if (has[0] || has[1] || has[2]) *err = set_dates(h, wp, has[0] ? &t[0] : NULL, has[1] ? &t[1] : NULL, has[2] ? &t[2] : NULL);
+        return 1;
+    }
+    case 100: case 96: return 1;                           // getpriority (0), setpriority: accepted
+    case 117: {                                            // getrusage(who, rusage *): this process's times and memory; children: none counted
+        if (!a2) { *err = 14; return 1; }
+        int64_t *ru = (int64_t *)a2;
+        memset(ru, 0, 144);
+        if ((int32_t)a1 == 0) {
+            FILETIME c, x, k, u; PROCESS_MEMORY_COUNTERS mc;
+            GetProcessTimes(GetCurrentProcess(), &c, &x, &k, &u);
+            uint64_t ut = (uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime, kt = (uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime;
+            ru[0] = (int64_t)(ut / 10000000); *(int32_t *)&ru[1] = (int32_t)(ut % 10000000 / 10);
+            ru[2] = (int64_t)(kt / 10000000); *(int32_t *)&ru[3] = (int32_t)(kt % 10000000 / 10);
+            if (GetProcessMemoryInfo(GetCurrentProcess(), &mc, sizeof mc)) { ru[4] = (int64_t)mc.PeakWorkingSetSize; ru[8] = (int64_t)mc.PageFaultCount; }
+        }
+        return 1;
+    }
+    // POSIX named semaphores: Windows' own. sem_t is opaque on macOS: its address here is the handle, which a fork child
+    // inherits under the same number. The name goes with the last handle, not with sem_unlink.
+    case 268: {                                            // sem_open(name, oflag, mode, value)
+        char nm[LD_PATH]; DWORD session = 0;
+        if (!a1 || !*(const char *)a1) { *err = D_EINVAL; return 1; }
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        int k = snprintf(nm, sizeof nm, "Local\\xnuwin-sem-%lu-%s", session, (const char *)a1);
+        for (char *c = nm + 6; *c; c++) if (*c == '\\' || *c == '/') *c = '_';
+        (void)k;
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE h;
+        if (a2 & O_CREAT) {
+            h = CreateSemaphoreA(&sa, (LONG)a4, 0x7fffffff, nm);
+            if (h && (a2 & O_EXCL) && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(h); *err = D_EEXIST; return 1; }
+        } else h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, TRUE, nm);
+        if (!h) { *err = D_ENOENT; return 1; }
+        *val = (int64_t)h;
+        return 1;
+    }
+    case 269: if (!CloseHandle((HANDLE)a1)) *err = D_EINVAL; return 1;       // sem_close
+    case 270: return 1;                                                      // sem_unlink
+    case 273: if (!ReleaseSemaphore((HANDLE)a1, 1, NULL)) *err = D_EINVAL; return 1;   // sem_post
+    case 271: case 420: case 272: {                                          // sem_wait, sem_wait_nocancel, sem_trywait
+        DWORD r = WaitForSingleObject((HANDLE)a1, 0);
+        if (r == WAIT_OBJECT_0) return 1;
+        if (r == WAIT_FAILED) { *err = D_EINVAL; return 1; }
+        if (n == 272) { *err = 35; return 1; }                               // EAGAIN
+        HANDLE h = (HANDLE)a1;
+        if (sig_wait(blk(), 1, &h, INFINITE) < 0) *err = D_EINTR;
+        return 1;
+    }
     case 34: case 35: {                                    // chflags(path, flags) / fchflags(fd, flags): kept on NTFS files
         char wp[LD_PATH + 16];                             //   (ntfs_flags_set); elsewhere accepted, not kept
         if (n == 35) {
@@ -3842,8 +4155,43 @@ void bsd_stdio_pty(const char *spec) {
 
 int bsd_fd_is_console(int fd) { fdent *e = fd_get(fd); return e && e->kind == FD_CONSOLE; }
 
+// its Windows path again, from the macOS one (fchdir, getdirentries, fstat, xattrs go by it)
+static void fd_set_path(fdent *e) {
+    if ((e->kind != FD_FILE && e->kind != FD_DIR) || !e->mac_path || e->path) return;
+    char wp[LD_PATH], full[LD_PATH];
+    win_path(e->mac_path, wp, sizeof wp);
+    DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
+    e->path = _strdup(fn && fn < sizeof full ? full : wp);
+}
+
+// execve, posix_spawn: an fd the new image starts with, "fd:kind:flags:sfam:stype:connected:dir_pos:ofd:handle:macOS path"
+// (fd_spec writes it). Fds 0-2 have their handle already, as Windows' stdio.
+void bsd_exec_fd(const char *spec) {
+    int fd, kind, flags, sfam, stype, connected, at = 0;
+    unsigned long long pos, ofd, h;
+    if (sscanf(spec, "%d:%d:%d:%d:%d:%d:%llu:%llu:%llu:%n", &fd, &kind, &flags, &sfam, &stype, &connected, &pos, &ofd, &h, &at) < 9 || !at) return;
+    if (fd < 0 || fd >= MAX_FDS) return;
+    fdent *e = &fds[fd];
+    HANDLE hh = fd <= 2 ? e->h : (HANDLE)h;
+    memset(e, 0, sizeof *e);
+    e->kind = kind; e->h = hh; e->flags = flags; e->sfam = sfam; e->stype = stype; e->connected = connected; e->ofd = ofd;
+    if (spec[at]) e->mac_path = _strdup(spec + at);
+    if (kind == FD_VFS) {
+        if (e->mac_path && (e->vn = vfs_adopt(e->h, e->mac_path))) { e->h = vfs_handle(e->vn); vfs_seek(e->vn, pos); }
+        else { free(e->mac_path); memset(e, 0, sizeof *e); }
+        return;
+    }
+    if (kind == FD_SOCKET) { extern void sock_init(void); sock_init(); }
+    e->dir_pos = pos;
+    fd_set_path(e);
+}
+
 // ---- fork: hand the fd table to the child ---------------------------------------------------
-typedef struct { int fd, kind, flags, cloexec; uint64_t handle; char mac_path[512]; } fork_fd;
+typedef struct {
+    int fd, kind, flags, cloexec, sfam, stype, connected, made;
+    uint64_t handle, dir_pos, ofd;
+    char mac_path[512];
+} fork_fd;
 
 int bsd_export_fds(fork_fd *out, int max) {
     int n = 0;
@@ -3852,7 +4200,10 @@ int bsd_export_fds(fork_fd *out, int max) {
         if (fds[i].kind == FD_FREE) continue;
         HANDLE dup = NULL;
         if (!DuplicateHandle(GetCurrentProcess(), fds[i].h, GetCurrentProcess(), &dup, 0, TRUE, DUPLICATE_SAME_ACCESS)) continue;
-        out[n] = (fork_fd){ i, fds[i].kind, fds[i].flags, fds[i].cloexec, (uint64_t)dup, "" };
+        if (fds[i].kind == FD_FILE || fds[i].kind == FD_DIR) ofd_of(&fds[i]);   // the child's fds share the locks
+        out[n].fd = i; out[n].kind = fds[i].kind; out[n].flags = fds[i].flags; out[n].cloexec = fds[i].cloexec;
+        out[n].sfam = fds[i].sfam; out[n].stype = fds[i].stype; out[n].connected = fds[i].connected; out[n].made = fds[i].made;
+        out[n].handle = (uint64_t)dup; out[n].dir_pos = fds[i].dir_pos; out[n].ofd = fds[i].ofd;
         if (fds[i].mac_path) snprintf(out[n].mac_path, sizeof out[n].mac_path, "%s", fds[i].mac_path);
         n++;
     }
@@ -3869,7 +4220,11 @@ void bsd_import_fds(const fork_fd *in, int n) {
         fdent *e = &fds[in[k].fd];
         memset(e, 0, sizeof *e);
         e->kind = in[k].kind; e->h = (HANDLE)in[k].handle; e->flags = in[k].flags; e->cloexec = in[k].cloexec;
+        e->sfam = in[k].sfam; e->stype = in[k].stype; e->connected = in[k].connected; e->made = in[k].made;
+        e->dir_pos = in[k].dir_pos; e->ofd = in[k].ofd;
+        if (e->kind == FD_SOCKET) { extern void sock_init(void); sock_init(); }
         if (in[k].mac_path[0]) e->mac_path = _strdup(in[k].mac_path);
+        fd_set_path(e);
         if (e->kind == FD_VFS) {                           // opened again by path: the vnode's section is the fd's now
             if ((e->vn = vfs_adopt(e->h, e->mac_path))) e->h = vfs_handle(e->vn);
             else { free(e->mac_path); memset(e, 0, sizeof *e); }

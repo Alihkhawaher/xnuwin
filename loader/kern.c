@@ -1250,6 +1250,7 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
     }
     switch (n) {
     case 1: {                          // exit
+        { extern void bsd_made_done_all(void); bsd_made_done_all(); }
         extern void watch_flush(void);
         watch_flush();                 // XNUWIN_BREAK: what ran, before it is gone
         xnuwin_at_exit();

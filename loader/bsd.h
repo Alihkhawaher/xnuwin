@@ -39,7 +39,10 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_KQUEUE: kqueue(): its knotes are kq (bsd.c, "kqueue"; h is NUL)
 // FD_SOCKET: a socket (sock.c): h is a Winsock socket, always non-blocking underneath
 // FD_NECP: necp_open's fd (necp.c): priv is its clients (h is NUL)
-enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP };
+// FD_ZERO, FD_RANDOM: /dev/zero, /dev/random and /dev/urandom (h is NUL)
+enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP,
+       FD_ZERO, FD_RANDOM };
+#define MAX_FDS 2560                   // a multiple of 32 (select's sets)
 typedef struct vnode vnode;
 typedef struct {
     int kind;
@@ -57,6 +60,7 @@ typedef struct {
     int nosigpipe;                     //   SO_NOSIGPIPE
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
+    int made;                          // this open made the file, without x permission (see made_done)
 } fdent;
 typedef struct kqueue_s kqueue_t;
 

@@ -255,7 +255,7 @@ int sig_read(swapblk *b, HANDLE h, void *buf, DWORD n, DWORD *got, BOOL *ok);
 void sig_exec_handoff(void);           // execve: the new process takes over our mailbox
 int sig_exit_code(int sig);            // the exit code of a process killed by sig
 int sig_status_from_code(DWORD code);  // wait4: Darwin status from a child's exit code
-typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid; } sig_forkstate;
+typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid, umask; } sig_forkstate;
 void sig_export(swapblk *b, sig_forkstate *s);
 void sig_import(swapblk *b, const sig_forkstate *s);
 void sig_exec_state(char *out, size_t n);   // execve: dispositions and mask for the new image (--sig)

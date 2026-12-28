@@ -809,14 +809,16 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         return 1;
     }
     case 33: case 466: case 338: case 340: case 341: case 342: case 470: case 58: case 473: case 12: case 345:
-    case 136: case 475: case 10: case 137: case 472: case 200: {
-        int at = n == 466 || n == 470 || n == 473 || n == 475 || n == 472;
+    case 136: case 475: case 10: case 137: case 472: case 200:
+    case 15: case 16: case 34: case 138: case 221: case 282: case 364: case 467: case 468: case 524: case 277: case 292: {
+        int at = n == 466 || n == 470 || n == 473 || n == 475 || n == 472 || n == 467 || n == 468 || n == 524;
         int64_t dirfd = at ? a[0] : AT_FDCWD;
         const char *path = (const char *)a[at];
         if (!path) return 0;
         if (at && dyld_cache_probe(dirfd, path)) { *err = D_ENOENT; return 1; }
         int follow = !(n == 340 || n == 342 || n == 58 || n == 473 || (n == 470 && (a[3] & 0x20)) ||
-                       n == 10 || n == 137 || n == 472);
+                       n == 10 || n == 137 || n == 472 || n == 364 || (n == 221 && (a[4] & 1)) || (n == 524 && (a[5] & 1)) ||
+                       (n == 467 && (a[3] & 0x20)) || (n == 468 && (a[4] & 0x20)));
         if (!resolve(dirfd, path, follow, &r)) {
             if (n == 12) set_vcwd(NULL);                   // chdir out of the mounts
             if (r.redirected || (vcwd[0] && path[0] != '/') || (n == 12 && path[0] != '/')) {
@@ -827,6 +829,8 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
             return 0;
         }
         switch (n) {
+        case 277: return 0;
+        case 292:
         case 136: case 475:                                // mkdir: EEXIST before EROFS, as XNU does
             if (!r.err) { *err = D_EEXIST; return 1; }
             if (r.root && r.err == D_ENOENT) {             // write-through: the folder on NTFS

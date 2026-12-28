@@ -45,6 +45,7 @@ static BOOL CALLBACK wsa_start(PINIT_ONCE o, PVOID p, PVOID *c) {
     return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 static void wsa_init(void) { InitOnceExecuteOnce(&wsa_once, wsa_start, NULL, NULL); }
+void sock_init(void) { wsa_init(); }                       // an fd that came from another process (fork, execve)
 
 static int wsa_errno(int w) {
     if (w >= 10004 && w <= 10071) return w - 10000;        // WSAEINTR .. WSAEREMOTE: BSD's numbers
