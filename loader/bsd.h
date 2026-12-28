@@ -83,6 +83,9 @@ int pty_ioctl(fdent *e, uint32_t req, int64_t arg, int *err);
 int pty_rdev(fdent *e);
 int pty_path(const char *mac, int *rdev);   // 1: a pty device that exists, -1: one that doesn't, 0: not a pty path
 int pty_readable(fdent *e);
+int pty_ctty_dev(void);                // the controlling terminal: its dev_t, 0 none
+void pty_no_ctty(void);                // setsid: none any more
+int32_t pty_dev_fg(uint32_t dev);      // the foreground process group of the terminal dev, 0 if not known
 HANDLE pty_read_event(fdent *e);
 #define IS_PTY(e) ((e)->kind == FD_PTM || (e)->kind == FD_PTS)
 
@@ -96,6 +99,11 @@ const char *bsd_root(void);
 uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap);
 int bsd_attrs_supported(const uint32_t *al);
 void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packed next (0: each its own)
+
+// procs.c: other processes (ps, top)
+int procs_sysctl(const int *mib, unsigned n, void *old, size_t *oldlenp, int *r);   // 1: handled
+int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);   // 1: handled
+void procs_group(int what, uint32_t v);   // this process changed its group, session or terminal (OP_PROC_GROUP)
 
 // shreg.c: the shared region (dyld's shared cache)
 int shreg_syscall(uint32_t n, const int64_t *a, int64_t *val, int *err);   // 1: handled

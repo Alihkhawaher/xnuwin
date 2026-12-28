@@ -159,6 +159,19 @@ static int get_ctty(void) {
     if (ctty == -2) { char v[16]; ctty = GetEnvironmentVariableA("XNUWIN_CTTY", v, sizeof v) ? atoi(v) : -1; }
     return ctty;
 }
+int pty_ctty_dev(void) { return get_ctty() >= 0 ? 16 << 24 | get_ctty() : 0; }
+void pty_no_ctty(void) { ctty = -1; SetEnvironmentVariableA("XNUWIN_CTTY", NULL); }
+int32_t pty_dev_fg(uint32_t dev) {
+    char sn[64], in[64], on[64];
+    if (dev >> 24 != 16) return 0;
+    names((int)(dev & 0xffffff), sn, in, on, sizeof sn);
+    HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, sn);
+    const pty_shared *s = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof *s) : NULL;
+    int32_t fg = s ? s->fg_pgrp : 0;
+    if (s) UnmapViewOfFile(s);
+    if (m) CloseHandle(m);
+    return fg;
+}
 
 // 1: the path is a pty's (e is set up, or *err says why not); 0: not a pty path
 int pty_open(const char *mac, int flags, fdent *e, int *err) {
@@ -319,9 +332,10 @@ int pty_ioctl(fdent *e, uint32_t req, int64_t a3, int *err) {
         ctty = s->index;
         char v[16]; snprintf(v, sizeof v, "%d", ctty);
         SetEnvironmentVariableA("XNUWIN_CTTY", v);               // children inherit it (/dev/tty)
+        procs_group(3, (uint32_t)pty_ctty_dev());
         return 1;
     }
-    case 0x20007471: ctty = -1; SetEnvironmentVariableA("XNUWIN_CTTY", NULL); return 1;     // TIOCNOTTY
+    case 0x20007471: pty_no_ctty(); procs_group(3, 0); return 1;     // TIOCNOTTY
     case 0x40047478: *(int32_t *)arg = s->sid; return 1;          // TIOCGSID
     case 0x4004667f: {                                            // FIONREAD
         lock(s);

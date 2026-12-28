@@ -26,6 +26,8 @@
 #include "vfs.h"
 #include "ondemand.h"
 #include "../common/timeres.h"
+#include "../common/winproc.h"
+#include <psapi.h>
 
 static int verbose;
 static uint32_t cur_op; static unsigned long cur_pid;   // -v: the request being served (port_kill's log says who)
@@ -104,7 +106,8 @@ static const char *ko_name[] = { "port", "task", "thread", "host", "semaphore", 
 
 struct port {
     int ko;
-    task *ko_task;                 // KO_TASK: the task this port names
+    task *ko_task;                 // KO_TASK: the task this port names; KO_THREAD: the thread's
+    DWORD tid;                     // KO_THREAD: its Windows thread (0: not started, or ended)
     kmsg *head, *tail;
     int dead;
     CONDITION_VARIABLE cv;
@@ -168,7 +171,12 @@ struct task {
     int inherited;                 // its ports were set by its parent's posix_spawn (OP_TASK_INHERIT)
     int execd;                     // it exec'd into a newer image (xpcproxy into a daemon): its crashes are that one's
     DWORD ppid, pgid;              // its macOS parent and process group (OP_PROC_SET)
+    DWORD sid;                     // its session: the pid of the process that made it (setsid)
+    uint32_t tdev;                 // its controlling terminal's dev_t (0: none)
+    uint8_t *args; uint32_t argslen;   // int32 argc and the argv strings it was started with (OP_PROC_ARGS)
+    port **threads; int nthreads, capthreads;   // its macOS threads' ports, while they run
     char path[512];                // its program's macOS path ("": a fork child, as its parent's)
+    char comm[40];                 // its program's file name (a fork child: its parent's)
     ULONGLONG start;               // when it connected (FILETIME units): proc_info's start time
     uint32_t seq;                  // creation order: a newer image of the same macOS pid (execve) has a higher one
     DWORD exit_code;               // its Windows exit code, once dead (EVFILT_PROC's NOTE_EXIT status)
@@ -847,6 +855,7 @@ static kmsg *reply_no_exc_ports(int id) {
 
 static const char *server_root;      // --root: the macOS root (Windows path) of the loader that started us
 #include "iokit.c"
+#include "procs.c"
 
 static void kernel_server(task *t, port *kp, kmsg *m) {
     const mach_msg_header_t *h = (const void *)m->data;
@@ -865,10 +874,7 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
                 int32_t u = (int32_t)tt->uid, g = u ? 20 : 0;
                 int32_t tok[8] = { tt->auid_set ? (int32_t)tt->auid : u, u, g, tt->ruid_diff ? (int32_t)tt->ruid : u, g, (int32_t)(tt->mac_pid ? tt->mac_pid : tt->pid / 4), (int32_t)tt->asid, 1 };
                 memcpy(out, tok, sizeof tok); cnt = 8;
-            } else if (flavor == 20) { // MACH_TASK_BASIC_INFO: virtual, resident, resident_max (u64), user, system time, policy, suspend
-                uint64_t v[3] = { 1ull << 32, 64ull << 20, 64ull << 20 };
-                memcpy(out, v, sizeof v); cnt = 12;
-            } else { r = reply_simple(id, KERN_INVALID_ARGUMENT); VLOG("task_info flavor %d not supported\n", flavor); break; }
+            } else if (task_measure(tt, flavor, out, &cnt)) { r = reply_simple(id, KERN_INVALID_ARGUMENT); VLOG("task_info flavor %d not supported\n", flavor); break; }
             if (cnt > maxcnt) cnt = maxcnt;
             r = reply_simple(id, KERN_SUCCESS);
             r->data = realloc(r->data, 40 + cnt * 4);
@@ -876,6 +882,8 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             memcpy(r->data + 40, out, cnt * 4);
             r->size = 40 + cnt * 4;
             ((mach_msg_header_t *)r->data)->msgh_size = r->size;
+        } else if (id == 3402) {       // task_threads
+            r = reply_threads(id, tt);
         } else if (id == 3413) {       // task_set_exception_ports: accepted (exceptions are not delivered as messages)
             r = reply_simple(id, KERN_SUCCESS);
         } else if (id == 8000 || id == 8001) {   // task_restartable_ranges_register / _synchronize: no preemption to restart from
@@ -1034,6 +1042,8 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             port *s = m->nrights ? m->rights[0].p : NULL;
             if (!s || s->ko != KO_SEMAPHORE) r = reply_simple(id, KERN_INVALID_ARGUMENT);
             else { port_kill(s); r = reply_simple(id, KERN_SUCCESS); }
+        } else if (id == 4815 || id == 4816) {   // mach_vm_region(_recurse) of another task: ps and top do without its regions
+            r = reply_simple(id, 46);  // KERN_NOT_SUPPORTED
         } else { LOG("pid %lu: task routine %d not supported yet\n", t->pid, id); r = reply_simple(id, MIG_BAD_ID); }
         break;
     }
@@ -1146,6 +1156,20 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
         r = reply_simple(id, MIG_BAD_ID);
         break;
     case KO_THREAD:                    // scheduling policy: Windows schedules
+        if (id == 3612 && m->size >= 40) {   // thread_info(thread, flavor, count) -> thread_info_out[count]
+            int32_t out[16] = { 0 };
+            uint32_t cnt = 0, maxcnt = *(const uint32_t *)(m->data + 36);
+            int kr = thread_measure(kp, *(const int32_t *)(m->data + 32), out, &cnt);
+            r = reply_simple(id, kr);
+            if (kr) break;
+            if (cnt > maxcnt) cnt = maxcnt;
+            r->data = realloc(r->data, 40 + cnt * 4);
+            *(uint32_t *)(r->data + 36) = cnt;
+            memcpy(r->data + 40, out, cnt * 4);
+            r->size = 40 + cnt * 4;
+            ((mach_msg_header_t *)r->data)->msgh_size = r->size;
+            break;
+        }
         if (id == 3616 || id == 3617) { r = reply_simple(id, KERN_SUCCESS); break; }   // thread_policy, thread_policy_set
         if (id == 3618 && m->size >= 40) {   // thread_policy_get(thread, flavor, count, get_default) -> the defaults (zeros)
             uint32_t cnt = *(const uint32_t *)(m->data + 36);
@@ -1568,6 +1592,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 task *old = q->a[1] != 1 ? task_by_mac_pid((DWORD)q->a[1]) : NULL;
                 // the old image exec'd: its exit code will be this one's, and a crash this one's (crash loops)
                 if (old && old != t) old->execd = 1;
+                if (old && old != t) t->sid = old->sid;
                 if (old && old != t && !t->inherited) {
                     t->special[TASK_BOOTSTRAP_PORT] = old->special[TASK_BOOTSTRAP_PORT];
                     for (int i = 0; i < 3; i++) t->registered[i] = old->registered[i];
@@ -1582,6 +1607,12 @@ static DWORD WINAPI conn_main(LPVOID param) {
             if (te && te->p->ko == KO_THREAD) { r.o[2] = te->name; c->thread_port = te->p; }
             else { c->thread_port = port_new(KO_THREAD); r.o[2] = insert_right(t, (right){ c->thread_port, PORT_SEND }); }
             c->thread_name = (uint32_t)r.o[2];
+            if (q->a[3]) {             // a macOS thread (a[3]: its Windows id), not a helper's connection: task_threads
+                port *tp = c->thread_port;
+                tp->tid = (DWORD)q->a[3]; tp->ko_task = t;
+                if (t->nthreads == t->capthreads) t->threads = realloc(t->threads, sizeof *t->threads * (size_t)(t->capthreads = t->capthreads ? 2 * t->capthreads : 8));
+                t->threads[t->nthreads++] = tp;
+            }
             VLOG("pid %lu: thread connected (task 0x%llx, thread 0x%llx)\n", pid, r.o[0], r.o[2]);
             break;
         }
@@ -1672,17 +1703,41 @@ static DWORD WINAPI conn_main(LPVOID param) {
             r.ret = program_held(p);
             break;
         }
-        case OP_PROC_SET:
-            t->ppid = (DWORD)q->a[0]; t->pgid = (DWORD)q->a[1];
-            if (plen) snprintf(t->path, sizeof t->path, "%.*s", (int)plen, (const char *)payload);
-            else {                     // a fork child: the parent's bootstrap and registered ports, as XNU's fork
-                task *par = task_by_mac_pid(t->ppid);
-                if (par && par != t) {
-                    t->special[TASK_BOOTSTRAP_PORT] = par->special[TASK_BOOTSTRAP_PORT];
-                    for (int i = 0; i < 3; i++) t->registered[i] = par->registered[i];
-                }
+        case OP_PROC_SET: {
+            t->ppid = (DWORD)q->a[0]; t->pgid = (DWORD)q->a[1]; t->tdev = (uint32_t)q->a[2];
+            task *par = task_by_mac_pid(t->ppid);
+            if (par == t) par = NULL;
+            uint32_t pl = (uint32_t)strnlen((const char *)payload, plen);
+            const uint8_t *args = payload + pl + 1;
+            uint32_t argslen = plen > pl + 1 ? plen - pl - 1 : 0;
+            if (plen) snprintf(t->path, sizeof t->path, "%.*s", (int)pl, (const char *)payload);
+            else if (par) {            // a fork child: the parent's bootstrap and registered ports, as XNU's fork
+                t->special[TASK_BOOTSTRAP_PORT] = par->special[TASK_BOOTSTRAP_PORT];
+                for (int i = 0; i < 3; i++) t->registered[i] = par->registered[i];
+                args = par->args; argslen = par->argslen;
             }
+            proc_name(t, par);
+            free(t->args); t->args = NULL; t->argslen = 0;
+            if (argslen && (t->args = malloc(argslen))) memcpy(t->args, args, t->argslen = argslen);
+            // the parent's session, unless posix_spawn made one or execve kept one; none known (started from Windows): its own
+            if (!t->sid) t->sid = par && par->sid ? par->sid : MACPID(t);
             break;
+        }
+        case OP_PROC_GROUP:
+            if (q->a[0] == 1) t->pgid = (DWORD)q->a[1];
+            else if (q->a[0] == 2) { t->pgid = t->sid = MACPID(t); t->tdev = 0; }
+            else if (q->a[0] == 3) t->tdev = (uint32_t)q->a[1];
+            else r.ret = KERN_INVALID_ARGUMENT;
+            break;
+        case OP_PROC_LIST:
+            out = proc_list((DWORD)q->a[0], &outlen);
+            break;
+        case OP_PROC_ARGS: {
+            task *p = task_by_mac_pid((DWORD)q->a[0]);
+            if (!p) { r.ret = 3; break; }  // ESRCH
+            if (p->argslen && (out = malloc(p->argslen))) memcpy(out, p->args, outlen = p->argslen);
+            break;
+        }
         case OP_TASK_FOR_PID: {        // no entitlement checks: every process here is the user's own
             task *p = task_by_mac_pid((DWORD)q->a[0]);
             if (!p) { r.ret = 5; break; }
@@ -1874,6 +1929,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             task *child = task_for_pid((DWORD)q->a[0]);
             child->special[TASK_BOOTSTRAP_PORT] = t->special[TASK_BOOTSTRAP_PORT];
             child->inherited = 1;
+            if (q->a[1]) child->sid = child->pid / 4;       // POSIX_SPAWN_SETSID
             child->asid = t->asid; child->auid = t->auid; child->auid_set = t->auid_set;   // its audit session
             for (int i = 0; i < 3; i++) child->registered[i] = t->registered[i];
             port *sys = NULL;          // a launchd port given as its bootstrap port: the default for tasks from Windows?
@@ -2082,6 +2138,8 @@ static DWORD WINAPI conn_main(LPVOID param) {
     CloseHandle(c->pipe);
     AcquireSRWLockExclusive(&L);
     nconns--;
+    for (int i = 0; c->t && c->thread_port && i < c->t->nthreads; i++)      // its thread is gone
+        if (c->t->threads[i] == c->thread_port) { c->t->threads[i] = c->t->threads[--c->t->nthreads]; c->thread_port->tid = 0; break; }
     ReleaseSRWLockExclusive(&L);
     free(c);
     return 0;

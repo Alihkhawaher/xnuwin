@@ -231,6 +231,9 @@ static inline uint64_t prof_now(void) { LARGE_INTEGER q; QueryPerformanceCounter
 extern uint64_t prof_start, prof_mmap, prof_patch, prof_fork_copy, prof_mmap_bytes;
 extern int prof_maps;
 
+// procs.c: tells xnuwin-server who this process is, at its start (path NULL: a fork child, its parent's program)
+void procs_announce(swapblk *b, DWORD ppid, const char *path, int argc, char **argv);
+
 // signal.c: POSIX signals. Delivered when a thread leaves a syscall (the gate),
 // through the trampoline libc registered (Apple's _sigtramp), as XNU's sendsig does.
 #define D_EINTR 4

@@ -408,8 +408,7 @@ void fork_child_finish(swapblk *b) {
     fork_blob *fb = child_blob;
     {   // for proc_info: our parent and group; no path, the parent's program is ours
         extern DWORD xnuwin_ppid(void);
-        uint64_t pa[2] = { xnuwin_ppid(), (uint64_t)(uint32_t)xnuwin_pgid }, po[4];
-        server_call(b, OP_PROC_SET, pa, 2, NULL, 0, po, NULL, NULL);
+        procs_announce(b, xnuwin_ppid(), NULL, 0, NULL);
     }
     VLOG("fork child: copying %d regions of the parent's memory\n", fb->nregions);
     uint64_t t0 = prof_now();
