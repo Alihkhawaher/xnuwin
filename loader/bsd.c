@@ -173,6 +173,9 @@ int bsd_fd_new(int kind, HANDLE h, int flags) {
     if (fd >= 0) { fds[fd].kind = kind; fds[fd].h = h; fds[fd].flags = flags; }
     return fd;
 }
+void bsd_exiting(void) {                                   // the terminals this process has open, as their master hears of it
+    for (int i = 0; i < MAX_FDS; i++) if (fds[i].kind == FD_PTS && fds[i].h) fd_close(&fds[i]);
+}
 void bsd_fd_free(int fd) { fdent *e = fd_get(fd); if (e) fd_close(e); }
 const char *bsd_fd_mac_path(int64_t fd) { fdent *e = fd_get(fd); return e ? e->mac_path : NULL; }
 int bsd_fd_install(vnode *vn, HANDLE h, const char *mac_path, int flags) {
@@ -1057,7 +1060,8 @@ static void fd_close(fdent *e) {
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
     if (e->kind == FD_NECP) { necp_free(e->priv); e->priv = NULL; }
     if (e->kind == FD_KQUEUE) { extern void bsd_kq_release(struct kqueue_s *); bsd_kq_release(e->kq); e->kq = NULL; }
-    if (e->h && e->h != INVALID_HANDLE_VALUE && e - fds > 2) CloseHandle(e->h);
+    if (e->h && e->h != INVALID_HANDLE_VALUE && (e - fds > 2 || e->kind == FD_PTS)) CloseHandle(e->h);
+    if (e->kind == FD_PTS) { extern void pty_slave_closed(const char *); pty_slave_closed(e->mac_path); }
     free(e->path); free(e->mac_path);
     memset(e, 0, sizeof *e);
 }
@@ -3649,7 +3653,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             VLOG("getattrlist %s: errno %d\n", n == 228 ? "(fd)" : (const char *)(at ? a2 : a1), e2);
             *err = e2; return 1;
         }
-        const char *path = n == 228 ? "" : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
+        const char *path = n == 228 ? (fd_get(a1) && fd_get(a1)->mac_path ? fd_get(a1)->mac_path : "") : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
         const char *name = slash && slash[1] ? slash + 1 : path;
         uint8_t ent[2048];
         int mountpoint = !strcmp(path, "/");

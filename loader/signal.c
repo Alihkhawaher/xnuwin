@@ -77,6 +77,7 @@ static void die(int sig) __attribute__((noreturn));
 static void die(int sig) {
     if (dfl_dumps(sig)) LOG("macOS process terminated by %s\n", names[sig]);
     else VLOG("terminated by %s\n", names[sig]);
+    { extern void bsd_exiting(void); bsd_exiting(); }
     xnuwin_at_exit();
     ExitProcess((UINT)sig_exit_code(sig));
 }
