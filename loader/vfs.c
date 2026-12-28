@@ -242,12 +242,11 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     extern int bsd_shim_links_root(void);
     extern const char *bsd_mid_links(const char *p, char *out, size_t n);
     char pre[LD_PATH], tgt[LD_PATH];
-    if (bsd_shim_links_root()) {      // a root of xnuwin's own links (no Windows symlinks): one rewrite, then the path
-        const char *q = bsd_mid_links(path, pre, sizeof pre);
-        if (q != path) { snprintf(next, n, "%s", q); return 1; }
-        if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
-        return 0;
-    }
+    // xnuwin's own links (setup's, and those made with ln -s): one rewrite, then the path
+    const char *q = bsd_mid_links(path, pre, sizeof pre);
+    if (q != path) { snprintf(next, n, "%s", q); return 1; }
+    if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
+    if (bsd_shim_links_root()) return 0;   // no Windows symlinks in this root
     DWORD at = ntfs_attr(path);
     if (at != INVALID_FILE_ATTRIBUTES && !(follow && (at & FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
     if (at == INVALID_FILE_ATTRIBUTES) {
@@ -759,6 +758,9 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
     case 13:                                               // fchdir
         if (!(e = vfd(a[0]))) { set_vcwd(NULL); return 0; }
         if (e->vn->sec) { *err = D_ENOTDIR; return 1; }
+        // Windows' own current folder goes along, as chdir's: a folder it stays in can't be removed (rm -rf /tmp/x from /)
+        { char point[LD_PATH], wp[LD_PATH];
+          if (!mount_point(e->vn->mid, point, sizeof point)) { bsd_win_path(point, wp, sizeof wp); SetCurrentDirectoryA(wp); } }
         set_vcwd(e->mac_path);
         return 1;
     case 54:                                               // ioctl: FIONREAD

@@ -228,9 +228,9 @@ static const char *mac_abs(const char *p, char *out, size_t n) {
 // A root made without Windows symlinks (no Developer Mode: setup/xnuwin-setup.c) holds macOS's symlinks as
 // xnuwin's own links, "<path>.xnuwin-link" files holding the target (symlinks, below). Windows follows a Windows
 // symlink anywhere in a path by itself, but not these: a path through one (/etc/hosts, /etc being a link to
-// private/etc) is rewritten here, before Windows sees it. Only in such a root (marked by <root>/.xnuwin/shim-links), and
-// only when the path's folder isn't there as it stands. The last component is left alone (lstat, unlink and
+// private/etc) is rewritten here, before Windows sees it, only when the path's folder isn't there as it stands. The last component is left alone (lstat, unlink and
 // readlink work on the link itself; stat and open follow it themselves).
+// (Every root has such links, not only one marked so: ln -s makes them. The mark says there are no Windows symlinks.)
 static int mid_links_on = -1;
 // Folders found missing on NTFS with no link of ours there (most of the system volume's: they are only in its
 // archive): nothing below one is on NTFS either, so a path under it needs no more lookups. Kept for a second, and
@@ -307,7 +307,6 @@ static int shim_links_root(void) {      // this root holds macOS's symlinks as x
 }
 static const char *mid_links(const char *p, char *out, size_t n) {
     if (p[0] != '/') return p;
-    if (!shim_links_root()) return p;
     char cur[LD_PATH], wp[LD_PATH + 16], t[1024];
     snprintf(cur, sizeof cur, "%s", p);
     int changed = 0;
@@ -349,7 +348,6 @@ const char *bsd_mid_links(const char *p, char *out, size_t n) { return mid_links
 // vfs.c: the target of xnuwin's own link at a macOS path (nothing real there), NUL-terminated (0), or -1
 int bsd_shim_link(const char *mac, char *out, size_t n) {
     char wp[LD_PATH + 16], m[LD_PATH];
-    if (!shim_links_root()) return -1;                     // (a root with Windows symlinks: none of these)
     const char *q = mid_links(mac, m, sizeof m);
     if (q[0] != '/') return -1;
     const char *sl = strrchr(q, '/');
@@ -366,7 +364,7 @@ static void win_path(const char *p, char *out, size_t n) {
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
     }
-    if (p[0] == '/' && shim_links_root()) p = mid_links(p, m, sizeof m);
+    if (p[0] == '/') p = mid_links(p, m, sizeof m);
     if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
     else snprintf(out, n, "%s", p);                       // relative, or already a Windows path
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
@@ -3468,6 +3466,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         case 64:                                           // F_SETPROTECTIONCLASS (containermanagerd sets its folders')
             *err = 45;                                     // ENOTSUP, as a volume without classes
             return 1;
+        case 76: return 1;                                 // F_SINGLE_WRITER: a hint of copyfile's
         case 50:                                           // F_GETPATH (MAXPATHLEN buffer)
             if (!e->mac_path) { *err = D_EINVAL; return 1; }
             // a file outside the root keeps a relative path, which no macOS path names: getcwd() returning
