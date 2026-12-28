@@ -118,7 +118,7 @@ struct port {
     uint64_t timer_due;            //   when (FILETIME units), 0 if not armed
     int is_set;                    // a port set: receiving on it takes a message from any member
 #define PSETS 64                   // port sets a port can be in at once (CFRunLoop: its wake-up port is in every mode's set)
-    port *psets[PSETS];              // the sets this port is a member of (as in XNU, several: CFRunLoop puts a source's
+    port **psets;                    // PSETS of them, once it is in one (else NULL: most never are, and ports are never freed): the sets this port is a member of (as in XNU, several: CFRunLoop puts a source's
                                    // port in the set of each mode it is scheduled in); NULL slots and dead sets: none
     char svc[64];                  // -v: the service a lookup reply named it (launchd's service ports)
     char lookup[64];               // -v: a reply port: the service its lookup asked for
@@ -162,6 +162,8 @@ struct task {
     uint32_t dirty_track; int dirty;   // proc_track_dirty's flags and the dirty bit (launchd reads them: idle exit)
     HANDLE proc, wait;
     entry *ents; uint32_t cap;
+    uint32_t free_lo;              // no free entry below this one (ent_new takes the lowest free, as before)
+    uint32_t *hx, hcap, hfill;     // port -> its send/receive entry: open addressing over entry numbers, 0 = never used
     port *self;
     port *special[TASK_SPECIAL_MAX];
     port *registered[3];           // mach_ports_register: what tasks it starts look up (launchd's inheritance port)
@@ -212,7 +214,9 @@ static struct { char name[128]; port *p; } services[512];
 static int nconns;
 static LONG ever_connected;
 
+static uint64_t nports;                // made so far
 static port *port_new(int ko) {
+    nports++;
     port *p = calloc(1, sizeof *p);
     p->ko = ko;
     InitializeConditionVariable(&p->cv);
@@ -225,6 +229,7 @@ static void kmsg_free(kmsg *m) {
     free(m->ool); free(m->oolsz); free(m->rights); free(m->data); free(m);
 }
 
+static int pset_del(port *p, port *s);
 static void enqueue(port *p, kmsg *m);
 static void port_kill(port *p);
 static entry *ent_get(task *t, uint32_t name);
@@ -347,6 +352,7 @@ static void port_kill(port *p) {
         return;
     }
     p->dead = 1;
+    free(p->psets); p->psets = NULL;
     if (p->ns_notify) { send_once_notify(p->ns_notify); p->ns_notify = NULL; }   // a no-senders request ends unsent
     for (dnreq *d = p->dn, *nx; d; d = nx) {
         nx = d->next;
@@ -369,8 +375,9 @@ static entry *ent_get(task *t, uint32_t name) {
     return e->p && e->name == name ? e : NULL;
 }
 static entry *ent_new(task *t, port *p) {
-    uint32_t i = 1;
+    uint32_t i = t->free_lo ? t->free_lo : 1;
     while (i < t->cap && t->ents[i].p) i++;
+    t->free_lo = i + 1;
     if (i >= t->cap) {
         uint32_t ncap = t->cap ? t->cap * 2 : 64;
         t->ents = realloc(t->ents, ncap * sizeof *t->ents);
@@ -386,13 +393,38 @@ static entry *ent_new(task *t, port *p) {
     e->gen = gen; e->name = (i << 8) | gen; e->p = p;
     return e;
 }
+// The entry of a port's send and receive rights, found by a hash of the port: a scan of the whole table for every
+// right received held the big lock for 60 ms at a time once launchd's and Finder's tables had grown. An entry that
+// was freed or used again stays in the index and does not match; the index is made anew when it is 3/4 full.
+static uint32_t hx_slot(const task *t, const port *p) { return (uint32_t)(((uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull) >> 32) & (t->hcap - 1); }
+static int ent_rights(const entry *e) { return e->p && (e->recv || e->send); }
+static void hx_put(task *t, uint32_t i) {
+    uint32_t k = hx_slot(t, t->ents[i].p);
+    for (; t->hx[k]; k = (k + 1) & (t->hcap - 1)) if (t->hx[k] == i) return;
+    t->hx[k] = i; t->hfill++;
+}
+static void hx_add(task *t, entry *e) {    // after the entry's first send or receive right
+    if ((t->hfill + 1) * 4 > t->hcap * 3) {
+        uint32_t live = 1;
+        for (uint32_t i = 1; i < t->cap; i++) live += ent_rights(&t->ents[i]);
+        uint32_t n = 64;
+        while (n < live * 4) n *= 2;
+        free(t->hx); t->hx = calloc(n, sizeof *t->hx); t->hcap = n; t->hfill = 0;
+        for (uint32_t i = 1; i < t->cap; i++) if (ent_rights(&t->ents[i])) hx_put(t, i);
+    }
+    hx_put(t, (uint32_t)(e - t->ents));
+}
 static entry *ent_find(task *t, port *p) {
-    for (uint32_t i = 1; i < t->cap; i++)
-        if (t->ents[i].p == p && (t->ents[i].recv || t->ents[i].send)) return &t->ents[i];
+    if (!t->hcap) return NULL;
+    for (uint32_t k = hx_slot(t, p); t->hx[k]; k = (k + 1) & (t->hcap - 1)) {
+        entry *e = &t->ents[t->hx[k]];
+        if (e->p == p && ent_rights(e)) return e;
+    }
     return NULL;
 }
-static void ent_maybe_free(entry *e) {
-    if (!e->recv && !e->send && !e->sendonce) { e->p = NULL; e->name = 0; }
+static void ent_maybe_free(task *t, entry *e) {
+    uint32_t i = (uint32_t)(e - t->ents);
+    if (!e->recv && !e->send && !e->sendonce) { e->p = NULL; e->name = 0; if (i < t->free_lo) t->free_lo = i; }
 }
 
 // Give task t a right; returns its name there. Send and receive rights for
@@ -402,8 +434,10 @@ static uint32_t insert_right(task *t, right r) {
     entry *e;
     if (r.type == PORT_SEND_ONCE) { e = ent_new(t, r.p); e->sendonce = 1; return e->name; }
     e = ent_find(t, r.p);
+    int isnew = !e;
     if (!e) e = ent_new(t, r.p);
     if (r.type == PORT_RECEIVE) e->recv = 1; else { e->send++; sr_add(r.p, 1); }
+    if (isnew) hx_add(t, e);
     return e->name;
 }
 
@@ -412,7 +446,7 @@ static int copyin(task *t, uint32_t name, int disp, right *out) {
     entry *e = ent_get(t, name);
     if (!e) return KERN_INVALID_NAME;
     switch (disp) {
-    case MOVE_RECEIVE:   if (!e->recv) return KERN_INVALID_RIGHT; e->recv = 0; memset(e->p->psets, 0, sizeof e->p->psets); *out = (right){ e->p, PORT_RECEIVE }; break;   // out of its sets, as in XNU
+    case MOVE_RECEIVE:   if (!e->recv) return KERN_INVALID_RIGHT; e->recv = 0; pset_del(e->p, NULL); *out = (right){ e->p, PORT_RECEIVE }; break;   // out of its sets, as in XNU
     case MOVE_SEND:      if (!e->send) return KERN_INVALID_RIGHT; e->send--; *out = (right){ e->p, PORT_SEND }; break;
     case MOVE_SEND_ONCE: if (!e->sendonce) return KERN_INVALID_RIGHT; e->sendonce--; *out = (right){ e->p, PORT_SEND_ONCE }; break;
     // MOVE_SEND takes a reference from the table into flight (srights unchanged); these two make one
@@ -421,7 +455,7 @@ static int copyin(task *t, uint32_t name, int disp, right *out) {
     case MAKE_SEND_ONCE: if (!e->recv) return KERN_INVALID_RIGHT; *out = (right){ e->p, PORT_SEND_ONCE }; break;
     default: return KERN_INVALID_VALUE;
     }
-    ent_maybe_free(e);
+    ent_maybe_free(t, e);
     return KERN_SUCCESS;
 }
 
@@ -454,7 +488,7 @@ static void enqueue(port *p, kmsg *m) {
     p->tail = m;
     WakeAllConditionVariable(&p->cv);
     if (p->pn) pn_fire(p, 0);
-    for (int i = 0; i < PSETS; i++) {      // a receiver on any of its sets
+    for (int i = 0; p->psets && i < PSETS; i++) {      // a receiver on any of its sets
         port *s = p->psets[i];
         if (!s || s->dead) continue;
         WakeAllConditionVariable(&s->cv);
@@ -463,14 +497,16 @@ static void enqueue(port *p, kmsg *m) {
 }
 // port sets: is p a member of set s; add it (0, or 0x11 KERN_ALREADY_IN_SET; full: 6 KERN_RESOURCE_SHORTAGE);
 // take it out of s (0, or 0x12 KERN_NOT_IN_SET), or of every set (s NULL)
-static int pset_has(port *p, port *s) { for (int i = 0; i < PSETS; i++) if (p->psets[i] == s && s && !s->dead) return 1; return 0; }
+static int pset_has(port *p, port *s) { if (!p->psets) return 0; for (int i = 0; i < PSETS; i++) if (p->psets[i] == s && s && !s->dead) return 1; return 0; }
 static int pset_add(port *p, port *s) {
     if (pset_has(p, s)) return 0x11;
+    if (!p->psets) p->psets = calloc(PSETS, sizeof *p->psets);
     for (int i = 0; i < PSETS; i++) if (!p->psets[i] || p->psets[i]->dead) { p->psets[i] = s; return 0; }
     return 6;
 }
 static int pset_del(port *p, port *s) {
-    if (!s) { memset(p->psets, 0, sizeof p->psets); return 0; }
+    if (!p->psets) return s ? 0x12 : 0;
+    if (!s) { free(p->psets); p->psets = NULL; return 0; }
     for (int i = 0; i < PSETS; i++) if (p->psets[i] == s) { p->psets[i] = NULL; return 0; }
     return 0x12;
 }
@@ -631,7 +667,7 @@ static int msg_send(task *t, const uint8_t *msg, uint32_t size, const uint8_t *o
             for (uint32_t i = 1; !o->dead && i < o->cap; i++) if (o->ents[i].p == dest.p && o->ents[i].recv) { ht = o; rname = o->ents[i].name; break; }
         if (ht && ht != t) {
             int nsets = 0;
-            for (int k = 0; k < PSETS; k++) if (dest.p->psets[k] && !dest.p->psets[k]->dead) {
+            for (int k = 0; dest.p->psets && k < PSETS; k++) if (dest.p->psets[k] && !dest.p->psets[k]->dead) {
                 if (!nsets++) for (uint32_t i = 1; i < ht->cap; i++) if (ht->ents[i].p == dest.p->psets[k]) { sname = ht->ents[i].name; break; }
             }
             int q = 0; for (kmsg *k = dest.p->head; k; k = k->next) q++;
@@ -1347,6 +1383,8 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
         if (e->p && e->send) sr_sub(e->p, (int)e->send);   // its send rights go with it (other holders may be told)
         e->p = NULL; e->name = 0;
     }
+    free(t->ents); t->ents = NULL; t->cap = 0;
+    free(t->hx); t->hx = NULL; t->hcap = t->hfill = 0;
     port_kill(t->self);
     if (t->mac_pid == 1 && bootstrap_port != lite_bootstrap) {   // launchd gone: launchd-lite again
         int other = 0;
@@ -1444,8 +1482,8 @@ static task *task_by_mac_pid(DWORD mac_pid) {
 static int launchd_receives(port *p) {     // launchd (pid 1) holds p's receive right
     task *l = task_by_mac_pid(1);
     if (!l || l->mac_pid != 1) return 0;
-    for (uint32_t i = 1; i < l->cap; i++) if (l->ents[i].p == p && l->ents[i].recv) return 1;
-    return 0;
+    entry *e = ent_find(l, p);
+    return e && e->recv;
 }
 
 // ---- connections ------------------------------------------------------------------------------------
@@ -1519,6 +1557,21 @@ static DWORD WINAPI stats_main(LPVOID p) {
         for (int i = 0; i < 15 && snap[i].n; i++)
             fprintf(stats_f, "  %7u x  %8.1f ms  pid %lu %-24s op %u%s%.0d\n", snap[i].n, snap[i].ticks * 1000.0 / f.QuadPart,
                 snap[i].pid, snap[i].prog, snap[i].op, snap[i].msgid ? " msg " : "", snap[i].msgid);
+        AcquireSRWLockExclusive(&L);       // and the biggest port tables: a leak shows here
+        int ntasks = 0; task *big[5] = { 0 }; uint32_t used[5] = { 0 };
+        for (task *t = tasks; t; t = t->next) {
+            if (t->dead) continue;
+            uint32_t n = 0; ntasks++;
+            for (uint32_t i = 1; i < t->cap; i++) n += t->ents[i].p != NULL;
+            for (int k = 0; k < 5; k++) if (n > used[k]) {
+                memmove(used + k + 1, used + k, (size_t)(4 - k) * sizeof *used); memmove(big + k + 1, big + k, (size_t)(4 - k) * sizeof *big);
+                used[k] = n; big[k] = t; break;
+            }
+        }
+        fprintf(stats_f, "  %d live tasks, %llu ports made; most rights:", ntasks, (unsigned long long)nports);
+        for (int k = 0; k < 5 && big[k]; k++) fprintf(stats_f, " %u pid %lu %s;", used[k], big[k]->pid, strrchr(big[k]->path, '/') ? strrchr(big[k]->path, '/') + 1 : big[k]->path);
+        ReleaseSRWLockExclusive(&L);
+        fprintf(stats_f, "\n");
         fflush(stats_f);
     }
 }
@@ -1734,7 +1787,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             if (q->a[0] == 0) { port *p = port_new(KO_NONE); r.o[0] = insert_right(t, (right){ p, PORT_RECEIVE }); break; }
             entry *e = ent_get(t, (uint32_t)q->a[1]);
             if (!e || !e->recv) { r.ret = KERN_INVALID_ARGUMENT; break; }
-            if (q->a[0] == 1) { timer_cancel(e->p); e->recv = 0; port_kill(e->p); ent_maybe_free(e); }
+            if (q->a[0] == 1) { timer_cancel(e->p); e->recv = 0; port_kill(e->p); ent_maybe_free(t, e); }
             else if (q->a[0] == 2) timer_arm(e->p, q->a[2]);
             else r.o[0] = timer_cancel(e->p);
             break;
@@ -1766,7 +1819,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             else if (e->send) { e->send--; sr_sub(e->p, 1); }
             else if (e->sendonce) { e->sendonce--; send_once_notify(e->p); }
             else r.ret = KERN_INVALID_RIGHT;
-            if (e) ent_maybe_free(e);
+            if (e) ent_maybe_free(t, e);
             break;
         }
         case OP_PORT_REQUEST_NOTIFY: {  // port-destroyed (0x45) or dead-name (0x48); see port_kill
@@ -1778,7 +1831,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 entry *ne = ent_get(t, nname);
                 if (!ne) { r.ret = KERN_INVALID_NAME; break; }
                 if (poly == 21 && ne->recv) notify = ne->p;                               // MAKE_SEND_ONCE
-                else if (poly == 18 && ne->sendonce) { ne->sendonce--; notify = ne->p; ent_maybe_free(ne); }   // MOVE_SEND_ONCE
+                else if (poly == 18 && ne->sendonce) { ne->sendonce--; notify = ne->p; ent_maybe_free(t, ne); }   // MOVE_SEND_ONCE
                 else { r.ret = 17; break; }                                             // KERN_INVALID_RIGHT
             }
             if (msgid == MACH_NOTIFY_PORT_DESTROYED) {
@@ -1828,7 +1881,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 if (d == -1 && e->recv) { e->recv = 0; port_kill(e->p); }   // a set: its members are in none now
                 else if (d) r.ret = KERN_INVALID_VALUE;
             } else r.ret = KERN_INVALID_VALUE;
-            ent_maybe_free(e);
+            ent_maybe_free(t, e);
             break;
         }
         case OP_PORT_INSERT_RIGHT: {
@@ -1842,6 +1895,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             if (got.type == PORT_SEND) e->send++;
             else if (got.type == PORT_SEND_ONCE) e->sendonce++;
             else e->recv = 1;
+            if (ent_rights(e)) hx_add(t, e);
             break;
         }
         case OP_MSG: {

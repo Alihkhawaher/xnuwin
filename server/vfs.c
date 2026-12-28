@@ -764,13 +764,22 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
     case OP_VFS_OPEN: {
         uint64_t size = 0, off = 0;
         int err = 0;
+        LARGE_INTEGER c0, c1, c2, c3, fq; QueryPerformanceCounter(&c0);
         HANDLE sec = vfs_file_section(q->a[0], q->a[1], &size, &off, &err);
+        QueryPerformanceCounter(&c1);
         if (!sec) { r->ret = err; return; }
         HANDLE cp = OpenProcess(PROCESS_DUP_HANDLE, FALSE, client_pid), theirs = NULL;
+        QueryPerformanceCounter(&c2);
         if (!cp || !DuplicateHandle(GetCurrentProcess(), sec, cp, &theirs, SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE, FALSE, 0)) r->ret = E_PERM;
         if (cp) CloseHandle(cp);
         CloseHandle(sec);
         r->o[0] = (uint64_t)theirs; r->o[1] = size; r->o[2] = off;
+        QueryPerformanceCounter(&c3); QueryPerformanceFrequency(&fq);
+        if (c3.QuadPart - c0.QuadPart > fq.QuadPart / 50) {   // over 20 ms
+            char pt[1024] = ""; mnt *m = mnt_get(q->a[0]); if (m) { inode_path(m, q->a[1], pt, sizeof pt); ReleaseSRWLockExclusive(&m->lk); }
+            LOG("slow open: section %lld ms, process %lld ms, handle %lld ms: %s (%llu bytes)\n", (c1.QuadPart - c0.QuadPart) * 1000 / fq.QuadPart,
+                (c2.QuadPart - c1.QuadPart) * 1000 / fq.QuadPart, (c3.QuadPart - c2.QuadPart) * 1000 / fq.QuadPart, pt, (unsigned long long)size);
+        }
         return;
     }
     case OP_VFS_PATH: {
