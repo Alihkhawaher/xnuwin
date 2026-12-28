@@ -1207,6 +1207,13 @@ static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     int kind, fd;
     char fl[LD_PATH], am[LD_PATH];
     mac = mac_abs(mac, am, sizeof am);
+    char ts[LD_PATH];
+    size_t ml = strlen(mac);
+    if (ml > 1 && ml < sizeof ts && mac[ml - 1] == '/') {  // "/Applications/": the folder, whose listing came out empty
+        memcpy(ts, mac, ml + 1);
+        while (ml > 1 && ts[ml - 1] == '/') ts[--ml] = 0;
+        mac = ts; flags &= ~O_SYMLINK;
+    }
     if (flags & O_SYMLINK) {                               // a link itself, not what it names (copyfile, lutimes): its stat,
         char lp[LD_PATH + 16]; int64_t len = 0;            // xattrs and dates by fd; there is nothing in it to read
         HANDLE h = open_link(mac, lp, sizeof lp, &len);
@@ -1589,6 +1596,24 @@ static int data_path_from_id(uint64_t ino, char *out, size_t n) {
     bsd_syscall(340, (int64_t)out, (int64_t)&st, 0, 0, 0, 0, &v, &e);
     if (e || st.st_ino != ino) snprintf(out, n, "/System/Volumes/Data%s", rel);
     return 0;
+}
+
+// "/.vol/<device>/<file id>[/rest]" (Carbon's FSRefs are opened so): the path it means. 1: it was one
+int bsd_vol_path(const char *p, char *out, size_t n) {
+    extern int vfs_fsgetpath(uint32_t, uint64_t, char *, size_t);
+    extern uint32_t vfs_data_dev(void);
+    char *e, *f, d[LD_PATH];
+    if (strncmp(p, "/.vol/", 6)) return 0;
+    uint32_t dev = (uint32_t)strtoul(p + 6, &e, 10);
+    if (*e != '/') return 0;
+    uint64_t id = !strncmp(e + 1, "@", 1) ? 2 : strtoull(e + 1, &f, 10);   // "@": the volume's root
+    if (e[1] == '@') f = e + 2;
+    if (f == e + 1 || (*f && *f != '/')) return 0;
+    int r = vfs_fsgetpath(dev, id, d, sizeof d);
+    if (r < 0 && dev == vfs_data_dev()) r = data_path_from_id(id, d, sizeof d);
+    if (r) return 0;
+    snprintf(out, n, "%s%s", d, f);
+    return 1;
 }
 
 // the file id of a macOS path's parent folder (stat64 of its dirname), or 0

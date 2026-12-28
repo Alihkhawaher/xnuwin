@@ -1829,6 +1829,10 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
         }
         if (path && !IsBadStringPtrA(path, 256)) snprintf(det, sizeof det, "\"%.200s\"", path);
         else snprintf(det, sizeof det, "0x%llx 0x%llx", (unsigned long long)a1, (unsigned long long)a2);
+        if (n == 220 && !IsBadReadPtr((const void *)a2, 24)) {      // getattrlist: which attributes
+            const uint32_t *al = (const uint32_t *)a2; size_t k = strlen(det);
+            snprintf(det + k, sizeof det - k, " %x %x %x %x %x", al[1], al[2], al[3], al[4], al[5]);
+        }
     } else if (b->tr_dlen) snprintf(det, sizeof det, "%s", b->tr_detail);
     else snprintf(det, sizeof det, "0x%llx 0x%llx", (unsigned long long)a1, (unsigned long long)a2);
     for (char *c = det; *c; c++) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';

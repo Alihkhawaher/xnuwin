@@ -279,7 +279,9 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     memset(r, 0, sizeof *r);
     const char *a = absolute(dirfd, path, tmp, sizeof tmp);
     if (!a) { snprintf(r->path, sizeof r->path, "%s", path); return 0; }
-    snprintf(cur, sizeof cur, "%s", a);
+    extern int bsd_vol_path(const char *p, char *out, size_t n);
+    if (a[0] == '/' && a[1] == '.' && a[2] == 'v' && bsd_vol_path(a, cur, sizeof cur)) r->redirected = 1;   // by its number
+    else snprintf(cur, sizeof cur, "%s", a);
     for (int hop = 0; hop < 32; hop++) {
         normalize(cur, r->path, sizeof r->path);
         const char *rel;

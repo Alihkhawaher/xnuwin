@@ -1735,7 +1735,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 a = task_by_mac_pid(a->ppid);
                 if (a && a != p) path = a->path; else break;
             }
-            r.o[0] = p->ppid; r.o[1] = p->uid; r.o[2] = p->pgid ? p->pgid : (p->mac_pid ? p->mac_pid : p->pid / 4); r.o[3] = p->start;
+            r.o[0] = parent_of(p); r.o[1] = p->uid; r.o[2] = p->pgid ? p->pgid : (p->mac_pid ? p->mac_pid : p->pid / 4); r.o[3] = p->start;
             outlen = (uint32_t)strlen(path);
             out = malloc(outlen + 1); memcpy(out, path, outlen + 1);
             break;
