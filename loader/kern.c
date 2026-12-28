@@ -363,6 +363,7 @@ static void *vm_alloc_over(void *want, uint64_t size, DWORD prot, int lazy) {
     MEMORY_BASIC_INFORMATION m;
     size = (size + 0xFFF) & ~0xFFFull;
     if (!VirtualQuery(want, &m, sizeof m) || m.State == MEM_FREE) return vm_alloc(want, size, prot, lazy);
+    if (m.Type == MEM_MAPPED && bsd_fview_private((uint64_t)want, size) < 0) return NULL;   // over a file's view: not into the file
     void *p = VirtualAlloc(want, size, MEM_COMMIT, PAGE_READWRITE);
     if (!p) return NULL;
     memset(p, 0, size);

@@ -1097,6 +1097,21 @@ static int posix_rename(const WCHAR *from, const WCHAR *to, int replace) {
     CloseHandle(h);
     return ok;
 }
+static HANDLE open_emptied(const WCHAR *w, DWORD access) {
+    size_t n = wcslen(w) + 32;
+    WCHAR *t = malloc(n * sizeof *t);
+    if (!t) return INVALID_HANDLE_VALUE;
+    _snwprintf(t, n, L"%ls.%lu-%lu.cut", w, GetCurrentProcessId(), GetCurrentThreadId());
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (CopyFileW(w, t, FALSE)) {
+        h = CreateFileW(t, access, share, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h != INVALID_HANDLE_VALUE && (!SetEndOfFile(h) || !posix_rename(t, w, 1))) { CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+        if (h == INVALID_HANDLE_VALUE) DeleteFileW(t);
+    }
+    free(t);
+    return h;
+}
 
 // ---- open ---------------------------------------------------------------------------------
 // ---- pipes and FIFOs ----
@@ -1251,9 +1266,17 @@ static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     e->h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp,
                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
     int made = e->h != INVALID_HANDLE_VALUE && (flags & O_CREAT) && (disp == CREATE_NEW || GetLastError() != ERROR_ALREADY_EXISTS);
-    if (e->h != INVALID_HANDLE_VALUE && (flags & O_TRUNC) && !is_dir && !made) SetEndOfFile(e->h);
+    if (e->h != INVALID_HANDLE_VALUE && (flags & O_TRUNC) && !is_dir && !made && !SetEndOfFile(e->h)) {
+        // Windows cuts no file while it is mapped somewhere (its old end stayed, silently, after what was written): an
+        // empty file with the same permissions and attributes takes its name, and the mapping keeps the old one
+        DWORD we = GetLastError();
+        CloseHandle(e->h); e->h = INVALID_HANDLE_VALUE;
+        if (we == ERROR_USER_MAPPED_FILE) e->h = open_emptied(w, access);
+        if (e->h == INVALID_HANDLE_VALUE) SetLastError(we);
+    }
+    DWORD oe = e->h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
     free(w);
-    if (e->h == INVALID_HANDLE_VALUE) { fd_unreserve(e); *err = errno_from_win(GetLastError()); return -1; }
+    if (oe) { fd_unreserve(e); *err = errno_from_win(oe); return -1; }
     e->kind = is_dir ? FD_DIR : FD_FILE;
     // the full path: a relative one (open(".") with the current folder outside the root) would mean another folder
     // after the next chdir, and fchdir back to it went nowhere (rm -rf then couldn't remove the folder it was in)
@@ -3218,6 +3241,9 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
         fd_close(e);
         return 1;
+    case 65: case 405:                                     // msync(addr, len, flags): a shared file's view, to the disk
+        FlushViewOfFile((void *)a1, (SIZE_T)a2);           // (what is written there is in the file for everyone already)
+        return 1;
     case 95: case 408: case 187:                           // fsync, fsync_nocancel, fdatasync
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
         if (e->kind == FD_FILE && !FlushFileBuffers(e->h)) *err = errno_from_win(GetLastError());
@@ -4593,21 +4619,24 @@ static DWORD prot_to_win(int p) {
 // committed private memory, in every process that maps it. When the file starts a section of its own it is now a
 // read-only view of it, as on macOS a file's pages are the page cache's: no commit. mprotect adding write makes it
 // private memory again (MAP_PRIVATE allows that); munmap unmaps it whole; fork maps it again in the child.
-typedef struct { uint64_t addr, len, base, secoff; HANDLE sec; } fview;   // base: the view (64 KB below addr)
+// MAP_SHARED of a file on the disk is a view too, a writable one when the file is open for writing: what is written
+// there is the file's, as every other mapping and read of it sees at once. (It was a private copy, and nothing written
+// to it reached the file: iconservicesagent's icon store stayed all zeros; linkers write their output this way.)
+typedef struct { uint64_t addr, len, base, secoff; HANDLE sec; int shared; } fview;   // base: the view (64 KB below addr); shared: 1 read, 2 write
 #define FVIEW_MAX 512
 static fview fviews[FVIEW_MAX];
 static SRWLOCK fview_lock = SRWLOCK_INIT;
 // a view of [off, off + len) of sec (a duplicate of it is kept); at 'want' if not 0 (a fork child): the address
-static uint8_t *fview_map(HANDLE sec, uint64_t off, uint64_t len, uint64_t want_base) {
+static uint8_t *fview_map(HANDLE sec, uint64_t off, uint64_t len, uint64_t want_base, int shared) {
     uint64_t soff = off & ~0xFFFFull, vlen = off - soff + len;
     HANDLE d = NULL;
     if (!DuplicateHandle(GetCurrentProcess(), sec, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) return NULL;
-    uint8_t *v = MapViewOfFileEx(d, FILE_MAP_READ, (DWORD)(soff >> 32), (DWORD)soff, (SIZE_T)vlen, (void *)want_base);
+    uint8_t *v = MapViewOfFileEx(d, shared == 2 ? FILE_MAP_WRITE : FILE_MAP_READ, (DWORD)(soff >> 32), (DWORD)soff, (SIZE_T)vlen, (void *)want_base);
     if (!v) { CloseHandle(d); return NULL; }
     AcquireSRWLockExclusive(&fview_lock);
     int i = 0;
     while (i < FVIEW_MAX && fviews[i].addr) i++;
-    if (i < FVIEW_MAX) fviews[i] = (fview){ (uint64_t)v + (off - soff), len, (uint64_t)v, off, d };
+    if (i < FVIEW_MAX) fviews[i] = (fview){ (uint64_t)v + (off - soff), len, (uint64_t)v, off, d, shared };
     ReleaseSRWLockExclusive(&fview_lock);
     if (i == FVIEW_MAX) { UnmapViewOfFile(v); CloseHandle(d); return NULL; }   // the table is full: copied, as before
     return v + (off - soff);
@@ -4631,13 +4660,14 @@ int bsd_fview_free(uint64_t addr, uint64_t len) {
     return hit;
 }
 // mprotect / vm_protect adding write over a file view: the view becomes private memory with its contents, at the same
-// addresses (MAP_PRIVATE's copy). 0 if nothing there was a view, 1 if done, -1 if it could not be.
-int bsd_fview_writable(uint64_t addr, uint64_t len) {
+// addresses (MAP_PRIVATE's copy). 0 if nothing there was a view, 1 if done, -1 if it could not be. A shared view stays
+// the file's (all: that one too, as something else is about to be put there).
+static int fview_private(uint64_t addr, uint64_t len, int all) {
     int r = 0;
     AcquireSRWLockExclusive(&fview_lock);
     for (int i = 0; i < FVIEW_MAX; i++) {
         fview *f = &fviews[i];
-        if (!f->addr || addr + len <= f->addr || addr >= f->addr + f->len) continue;
+        if (!f->addr || addr + len <= f->addr || addr >= f->addr + f->len || (f->shared && !all)) continue;
         uint64_t end = f->addr + f->len, base = f->base;
         uint8_t *tmp = malloc((size_t)(end - base));
         if (!tmp) { r = -1; break; }
@@ -4654,6 +4684,39 @@ int bsd_fview_writable(uint64_t addr, uint64_t len) {
     ReleaseSRWLockExclusive(&fview_lock);
     return r;
 }
+int bsd_fview_writable(uint64_t addr, uint64_t len) { return fview_private(addr, len, 0); }
+int bsd_fview_private(uint64_t addr, uint64_t len) { return fview_private(addr, len, 1); }
+// MAP_SHARED of a file on the disk. NULL: not possible as a view (past the file's end, or a fixed address within
+// memory that must stay): the caller makes a copy, as before.
+static uint8_t *map_shared_file(fdent *e, uint64_t addr, uint64_t len, int prot, int flags, uint64_t off) {
+    LARGE_INTEGER fs;
+    if ((off & 0xFFF) || !GetFileSizeEx(e->h, &fs) || off >= (uint64_t)fs.QuadPart) return NULL;
+    if (off + len > (((uint64_t)fs.QuadPart + 0xFFF) & ~0xFFFull)) return NULL;
+    uint64_t vlen = off + len > (uint64_t)fs.QuadPart ? (uint64_t)fs.QuadPart - off : len, base = 0;
+    int shared = 2;                    // the whole file as a section, writable if the file is open so
+    HANDLE sec = CreateFileMappingW(e->h, NULL, PAGE_READWRITE, 0, 0, NULL);
+    if (!sec && !(prot & 2)) { shared = 1; sec = CreateFileMappingW(e->h, NULL, PAGE_READONLY, 0, 0, NULL); }
+    if (!sec) return NULL;
+    if (flags & 0x10) {                // MAP_FIXED: what is there goes, if it is one whole allocation
+        base = addr - (off & 0xFFFF);
+        MEMORY_BASIC_INFORMATION m;
+        if ((base & 0xFFFF) || !VirtualQuery((void *)base, &m, sizeof m)) { CloseHandle(sec); return NULL; }
+        if (m.State != MEM_FREE) {
+            uint64_t end = (uint64_t)m.AllocationBase;
+            if (end == base && m.Type == MEM_MAPPED && bsd_fview_private(addr, len) < 0) end = 0;
+            while (end >= base && VirtualQuery((void *)end, &m, sizeof m) && m.State != MEM_FREE && (uint64_t)m.AllocationBase == base) end += m.RegionSize;
+            if (end <= base || end > ((addr + len + 0xFFFF) & ~0xFFFFull) || (off & 0xFFFF)) { CloseHandle(sec); return NULL; }
+            mem_untrack(base);
+            if (!VirtualFree((void *)base, 0, MEM_RELEASE)) { CloseHandle(sec); return NULL; }
+        }
+    }
+    uint8_t *p = fview_map(sec, off, vlen, base, shared);
+    CloseHandle(sec);                  // fview_map keeps a duplicate
+    if (!p) return NULL;
+    DWORD old;
+    if (shared == 2 && !(prot & 2)) VirtualProtect(p, vlen, prot_to_win(prot), &old);
+    return p;
+}
 // fork: the views, their sections' handles made inheritable for the child (a fork child's: fview_import)
 int bsd_fview_export(fork_fview *out, int max) {
     int n = 0;
@@ -4661,7 +4724,9 @@ int bsd_fview_export(fork_fview *out, int max) {
     for (int i = 0; i < FVIEW_MAX && n < max; i++) {
         if (!fviews[i].addr) continue;
         SetHandleInformation(fviews[i].sec, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        out[n++] = (fork_fview){ fviews[i].addr, fviews[i].len, fviews[i].base, fviews[i].secoff, (uint64_t)fviews[i].sec };
+        out[n++] = (fork_fview){ fviews[i].addr, fviews[i].len, fviews[i].base, fviews[i].secoff, (uint64_t)fviews[i].sec, (uint32_t)fviews[i].shared, 0 };
+        MEMORY_BASIC_INFORMATION m;
+        if (VirtualQuery((void *)fviews[i].addr, &m, sizeof m)) out[n - 1].prot = m.Protect;
     }
     ReleaseSRWLockShared(&fview_lock);
     return n;
@@ -4676,7 +4741,9 @@ int bsd_fview_import(const fork_fview *in, int n) {
     int bad = 0;
     for (int i = 0; i < n; i++) {
         HANDLE h = (HANDLE)in[i].sec;
-        uint8_t *p = fview_map(h, in[i].secoff, in[i].len, in[i].base);
+        uint8_t *p = fview_map(h, in[i].secoff, in[i].len, in[i].base, (int)in[i].shared);
+        DWORD old;
+        if (p && in[i].shared == 2 && in[i].prot != PAGE_READWRITE) VirtualProtect(p, in[i].len, in[i].prot, &old);
         if (p != (uint8_t *)in[i].addr) bad++;
         CloseHandle(h);                // the inherited handle: fview_map keeps a duplicate
     }
@@ -4708,13 +4775,24 @@ int bsd_mmap_file(int64_t fd, uint64_t addr, uint64_t len, int prot, int flags, 
         // a file that starts its own section (on the system volume, a big file's copy: server/vfs.c), and the
         // mapping within its last 64 KB granule (zeros past the end of the file, as mmap's last page has)
         if (sec && vfs_secoff(e->vn) == 0 && (uint64_t)off + sz <= ((fsize + 0xFFFF) & ~0xFFFFull) &&
-            (p = fview_map(sec, (uint64_t)off, sz, 0))) {
+            (p = fview_map(sec, (uint64_t)off, sz, 0, 0))) {
             bsd_note_mapping((uint64_t)p, sz, (uint64_t)off, e->mac_path);
             *out = (uint64_t)p;
             prof_maps++; prof_mmap_bytes += len; prof_mmap += prof_now() - t0;
             return 0;
         }
     }
+    if (views && e->kind == FD_FILE && (flags & 1) && !(prot & 4)) {   // MAP_SHARED: the file itself
+        if ((p = map_shared_file(e, addr, len, prot, flags, (uint64_t)off))) {
+            bsd_note_mapping((uint64_t)p, sz, (uint64_t)off, e->mac_path);
+            *out = (uint64_t)p;
+            prof_maps++; prof_mmap_bytes += len; prof_mmap += prof_now() - t0;
+            return 0;
+        }
+        if (prot & 2) LOG("mmap: %s shared for writing, %llu bytes at %lld: only a copy here, what is written there is lost\n",
+                          e->mac_path ? e->mac_path : "?", (unsigned long long)len, (long long)off);
+    }
+    if ((flags & 0x10) && bsd_fview_private(addr, sz) < 0) return D_ENOMEM;   // over a file's view: not into that file
     if (flags & 0x10) {                                             // MAP_FIXED
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQuery((void *)addr, &m, sizeof m) && m.State != MEM_FREE)

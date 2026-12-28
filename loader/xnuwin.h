@@ -216,12 +216,13 @@ const char *bsd_mapping_at(uint64_t addr, uint64_t *off);
 typedef struct { uint64_t base, size, off; char path[160]; } fork_fmap;   // fork hands the table to the child
 int bsd_export_maps(fork_fmap *out, int max);
 void bsd_import_maps(const fork_fmap *in, int n);
-typedef struct { uint64_t addr, len, base, secoff, sec; } fork_fview;   // read-only file views (bsd.c)
+typedef struct { uint64_t addr, len, base, secoff, sec; uint32_t shared, prot; } fork_fview;   // file views (bsd.c)
 int bsd_fview_export(fork_fview *out, int max);
 void bsd_fview_uninherit(void);
 int bsd_fview_import(const fork_fview *in, int n);
 int bsd_fview_free(uint64_t addr, uint64_t len);
 int bsd_fview_writable(uint64_t addr, uint64_t len);
+int bsd_fview_private(uint64_t addr, uint64_t len);
 
 // xnuwin.c
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);
