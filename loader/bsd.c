@@ -1204,6 +1204,39 @@ static void fd_close(fdent *e) {
     memset(e, 0, sizeof *e);
 }
 
+// A rename of this process's: its fds of the file (or of what is in the folder) go by the new path, as fchmod, fstat's
+// permissions, fgetxattr and F_GETPATH use it. (A file saved under another name first, then renamed over the old one,
+// had the usual permissions by its fd.) The old strings are left: another thread may be reading them.
+static char *moved_path(const char *p, const char *from, const char *to, char sep) {
+    size_t n = strlen(from);
+    if (!p || _strnicmp(p, from, n) || (p[n] && p[n] != sep)) return NULL;
+    char *r = malloc(strlen(to) + strlen(p + n) + 1);
+    strcpy(r, to); strcat(r, p + n);
+    return r;
+}
+static void fds_renamed(const char *w1, const char *w2, const char *m1, const char *m2) {
+    char a[LD_PATH], b[LD_PATH], *s;
+    DWORD x = GetFullPathNameA(w1, sizeof a, a, NULL), y = GetFullPathNameA(w2, sizeof b, b, NULL);
+    if (!x || x >= sizeof a || !y || y >= sizeof b) return;
+    AcquireSRWLockExclusive(&fd_lock);
+    for (int i = 0; i < MAX_FDS; i++) {
+        fdent *e = &fds[i];
+        if ((e->kind != FD_FILE && e->kind != FD_DIR) || !(s = moved_path(e->path, a, b, '\\'))) continue;
+        BY_HANDLE_FILE_INFORMATION f, g;                   // the same file still, not one that had the name before it
+        WCHAR *w = wide_long(s);
+        HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(w);
+        int same = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &f) && GetFileInformationByHandle(e->h, &g) &&
+                   f.nFileIndexHigh == g.nFileIndexHigh && f.nFileIndexLow == g.nFileIndexLow;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (!same) { free(s); continue; }
+        e->path = s;
+        if ((s = moved_path(e->mac_path, m1, m2, '/'))) e->mac_path = s;
+    }
+    ReleaseSRWLockExclusive(&fd_lock);
+}
+
 // ---- getdirentries64 ---------------------------------------------------------------------
 // struct direntry (64-bit inodes): u64 d_ino, u64 d_seekoff, u16 d_reclen, u16 d_namlen, u8 d_type, char d_name[]
 #define DT_DIR 4
@@ -3588,6 +3621,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             if (le) *err = le == ERROR_ACCESS_DENIED && fl && (GetFileAttributesW(y) & FILE_ATTRIBUTE_DIRECTORY) && GetFileAttributesW(y) != INVALID_FILE_ATTRIBUTES
                                ? ((GetFileAttributesW(x) & FILE_ATTRIBUTE_DIRECTORY) ? 66 : D_EISDIR) : errno_from_win(le);
         }
+        if (!*err) fds_renamed(w1, w2, from, to);
         if (!*err && path_present(old)) { WCHAR *o = wide_long(old); DeleteFileW(o); free(o); }
         free(x); free(y);
         return 1;
