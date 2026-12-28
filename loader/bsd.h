@@ -58,6 +58,16 @@ typedef struct {
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
 } fdent;
+#define MAX_FMAPS 2048
+typedef struct { uint64_t base, size, off; char *path; } fmap;   // a mapped file (bsd.c, "file mappings")
+// Where a process keeps what others may read of it (fdinfo.c): addresses in its memory
+typedef struct { uint64_t fds, fmaps, nfmaps, vcwd; } proc_tables;
+struct sockaddr_storage;
+void bsd_tables(proc_tables *t);
+DWORD sig_box_tables(int32_t pid, proc_tables *t);     // of the process with this macOS pid: its Windows pid, or 0
+void sock_addr_out(const struct sockaddr_storage *w, int wlen, uint8_t *m, uint32_t *mlen);   // a Windows address as macOS's
+int fdinfo(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);
+uint32_t fdinfo_count(uint32_t pid);
 typedef struct kqueue_s kqueue_t;
 
 // sock.c: sockets on Winsock
@@ -112,6 +122,7 @@ int shreg_enabled(void);
 // vfs.c
 void vfs_init(void);
 int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, int *err);   // 1: handled
+const char *vfs_cwd_at(void);
 const char *vfs_cwd(void);             // the current directory when it is in a mount, else NULL
 void vfs_retain(vnode *vn);
 void vfs_release(vnode *vn);

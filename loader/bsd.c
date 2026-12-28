@@ -3489,6 +3489,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             return 1;
         }
         if (procs_info(a1, a2, a3, a4, (void *)a5, a6, val, err)) return 1;   // the lists, task and BSD info (procs.c)
+        if (fdinfo(a1, a2, a3, a4, (void *)a5, a6, val, err)) return 1;       // open files (fdinfo.c)
         // PROC_INFO_CALL_PIDINFO (2) about any process, from what xnuwin-server knows of it (OP_PROC_INFO):
         //   PROC_PIDT_SHORTBSDINFO (13), PROC_PIDUNIQIDENTIFIERINFO (17)
         //   (libdispatch's firehose asks about itself; launchd about every caller), and
@@ -3967,11 +3968,14 @@ void bsd_import_fds(const fork_fd *in, int n) {
 // view into an existing allocation, so the bytes are read in (a private copy, which
 // is what MAP_PRIVATE asks for anyway). Executable mappings get their syscall stubs
 // exchanged before they become executable.
-typedef struct { uint64_t base, size, off; char *path; } fmap;
-static fmap fmaps[2048];
+static fmap fmaps[MAX_FMAPS];
 static int nfmaps;
 static SRWLOCK fmap_lock = SRWLOCK_INIT;
 
+void bsd_tables(proc_tables *t) {
+    t->fds = (uint64_t)(uintptr_t)fds; t->fmaps = (uint64_t)(uintptr_t)fmaps; t->nfmaps = (uint64_t)(uintptr_t)&nfmaps;
+    t->vcwd = (uint64_t)(uintptr_t)vfs_cwd_at();
+}
 int bsd_export_maps(fork_fmap *out, int max) {
     AcquireSRWLockShared(&fmap_lock);
     int n = nfmaps < max ? nfmaps : max;

@@ -120,7 +120,7 @@ static void fill_bsdinfo(const xw_proc *p, uint8_t *u) {                   // st
     memcpy(u, w, sizeof w);
     memcpy(u + 48, p->comm, strnlen(p->comm, 16));                         // pbi_comm[16]
     memcpy(u + 64, p->comm, strnlen(p->comm, 32));                         // pbi_name[32]
-    put32(u, 100, p->pgid);
+    put32(u, 96, fdinfo_count(p->pid)); put32(u, 100, p->pgid);
     put32(u, 108, p->tdev ? p->tdev : ~0u); put32(u, 112, p->tdev ? (uint32_t)pty_dev_fg(p->tdev) : 0);
     put64(u, 120, us / 1000000); put64(u, 128, us % 1000000);
 }

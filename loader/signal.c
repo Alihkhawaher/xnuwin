@@ -21,7 +21,7 @@
 //
 // A blocked syscall is cut short: waits include the thread's wake event, and
 // a pipe or console ReadFile is cancelled (CancelSynchronousIo).
-#include "xnuwin.h"
+#include "bsd.h"
 #include <immintrin.h>
 #include <stdarg.h>
 
@@ -201,7 +201,7 @@ int sig_read(swapblk *b, HANDLE h, void *buf, DWORD n, DWORD *got, BOOL *ok) {
 }
 
 // ---- the mailbox: kill() from other processes -------------------------------------
-typedef struct { volatile LONG pending; volatile LONG pgid; volatile LONG winpid; } sigbox;
+typedef struct { volatile LONG pending; volatile LONG pgid; volatile LONG winpid; proc_tables tab; } sigbox;
 static sigbox *box;
 static HANDLE box_map, box_event, box_quit, box_thread;
 static volatile LONG exec_waiting;         // after execve: the new image owns signals; we only wait
@@ -456,6 +456,7 @@ void sig_init(void) {
     box_quit = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (box && box_event) {
         box->pgid = xnuwin_pgid;
+        bsd_tables(&box->tab);
         box->winpid = (LONG)GetCurrentProcessId();
         box_thread = CreateThread(NULL, 64 * 1024, box_listener, NULL, 0, NULL);
     }
@@ -474,6 +475,17 @@ int sig_pid_alive(int32_t pid) {               // an xnuwin process with this ma
     HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, mn);
     if (m) CloseHandle(m);
     return m != NULL;
+}
+
+DWORD sig_box_tables(int32_t pid, proc_tables *t) {
+    char mn[64], en[64];
+    DWORD w = 0;
+    box_names(pid, mn, en, sizeof mn);
+    HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, mn);
+    const sigbox *b = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(sigbox)) : NULL;
+    if (b) { w = (DWORD)b->winpid; *t = b->tab; UnmapViewOfFile(b); }
+    if (m) CloseHandle(m);
+    return w;
 }
 
 // post sig to another process; 0 or a Darwin errno
