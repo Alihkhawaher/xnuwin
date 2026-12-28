@@ -1711,7 +1711,12 @@ static uint32_t attr_vol_entry(const uint32_t *al, const d_stat64 *st, const uin
         // takes file ids from CarbonCore's FileIDTree, which made up ids of its own: file reference URLs and
         // DesktopServices nodes broke (Finder found no home folder);
         // 2 TB files; interfaces: attribute lists, advisory locks, flock
-        PUT4(0x1 | 0x2 | 0x4 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x20000); PUT4(0x2 | 0x100 | 0x200); PUT4(0); PUT4(0);
+        // / and the Data volume are a pair, as a Mac's (VOL_GROUPS, SHARED_SPACE; / SEALED): CarbonCore then takes a
+        // path on Data as one under /. Without it, it cut the Data volume's mount point off "/Users/x" and read past
+        // the end (FSPathMakeRef: osascript FILE, folders in /Library, apps LaunchServices looks up).
+        extern uint32_t vfs_data_dev(void);
+        int slash = sf && !strcmp((const char *)sf + 88, "/"), pair = slash || (uint32_t)st->st_dev == vfs_data_dev();
+        PUT4(0x1 | 0x2 | 0x4 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x20000 | (pair ? 0x1800000 : 0) | (slash ? 0x2000000 : 0)); PUT4(0x2 | 0x100 | 0x200); PUT4(0); PUT4(0);
         PUT4(0x3ffffff); PUT4(0xfffff); PUT4(0); PUT4(0);
     }
     if (vol & A_VOL_UUID) {                                // one per volume (device), stable
