@@ -25,6 +25,7 @@
 #define O_CREAT 0x200
 #define O_TRUNC 0x400
 #define O_DIRECTORY 0x100000
+#define O_SYMLINK 0x200000
 
 struct vnode {
     volatile LONG refs;
@@ -415,7 +416,7 @@ const uint8_t *vfs_bytes(vnode *vn, uint64_t *size) { *size = vn->view ? vn->st.
 
 static int64_t do_open(int64_t dirfd, const char *path, int flags, char *buf, size_t bufn, int64_t *a_path, int *err, int *handled) {
     vres r;
-    *handled = resolve(dirfd, path, !(flags & O_NOFOLLOW), &r);
+    *handled = resolve(dirfd, path, !(flags & (O_NOFOLLOW | O_SYMLINK)), &r);
     if (!*handled) {                                       // not ours: bsd.c, perhaps with the path rewritten
         if (r.redirected || (vcwd[0] && path[0] != '/')) { snprintf(buf, bufn, "%s", r.path); *a_path = (int64_t)buf; }
         return 0;
@@ -432,9 +433,9 @@ static int64_t do_open(int64_t dirfd, const char *path, int flags, char *buf, si
     if (r.err) { *err = r.err; return -1; }
     if (writes) { *err = r.root ? D_EISDIR : D_EROFS; return -1; }
     int type = (int)(r.st.mode & S_IFMT);
-    if (type == S_IFLNK) { *err = D_ELOOP; return -1; }   // O_NOFOLLOW on a link
+    if (type == S_IFLNK && !(flags & O_SYMLINK)) { *err = D_ELOOP; return -1; }   // O_NOFOLLOW on a link
     if ((flags & O_DIRECTORY) && type != S_IFDIR) { *err = D_ENOTDIR; return -1; }
-    vnode *vn = type == S_IFDIR ? vn_new(r.mid, &r.st, NULL, 0) : vn_open(&r, err);
+    vnode *vn = type == S_IFDIR || type == S_IFLNK ? vn_new(r.mid, &r.st, NULL, 0) : vn_open(&r, err);
     if (!vn) return -1;
     int fd = bsd_fd_install(vn, vn->sec, r.path, flags);
     if (fd < 0) { vfs_release(vn); *err = D_EMFILE; return -1; }
@@ -738,8 +739,9 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         *val = (int64_t)e->vn->pos;
         return 1;
     }
-    case 339:                                              // fstat64
+    case 339: case 343:                                    // fstat64, fstat64_extended(fd, buf, xsec, xsec_size)
         if (!(e = vfd(a[0]))) return 0;
+        if (n == 343 && a[3]) *(uint64_t *)a[3] = 0;       // no ACL
         to_stat(&e->vn->st, (d_stat64 *)a[1]);
         return 1;
     case 344:                                              // getdirentries64(fd, buf, n, *basep)

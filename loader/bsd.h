@@ -61,6 +61,7 @@ typedef struct {
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
     int made;                          // this open made the file, without x permission (see made_done)
+    int64_t linklen;                   // FD_FILE opened with O_SYMLINK on a link: 1 + its target's length (0: not a link)
 } fdent;
 typedef struct kqueue_s kqueue_t;
 

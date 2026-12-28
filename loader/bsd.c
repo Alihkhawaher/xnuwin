@@ -62,6 +62,7 @@ static int ld_path_exists(const char *path) {
 #define O_TRUNC 0x400
 #define O_EXCL 0x800
 #define O_DIRECTORY 0x100000
+#define O_SYMLINK 0x200000
 #define O_CLOEXEC 0x1000000
 #define AT_FDCWD (-2)
 
@@ -953,17 +954,37 @@ int bsd_ntfs_link(const char *mac, char *out, size_t n) {
     return 0;
 }
 
-static int lstat_link(const char *mac, d_stat64 *st) {  // 1 = mac is a link (sidecar or NTFS), *st filled
-    char t[1024]; int64_t len = 0;
-    char wp[LD_PATH];
-    win_path(mac, wp, sizeof wp);
-    if (ntfs_readlink(wp, t, sizeof t, &len)) {
-        if (!is_link(mac)) return 0;
-        read_link(mac, t, sizeof t, &len);
+// The link itself, opened (its sidecar, or the NTFS symlink): its target's length, and its Windows path in wp
+static HANDLE open_link(const char *mac, char *wp, size_t n, int64_t *len) {   // INVALID_HANDLE_VALUE: mac is not a link
+    char t[1024];
+    win_path(mac, wp, n - sizeof LINK_SUFFIX);
+    if (ntfs_readlink(wp, t, sizeof t, len)) {
+        if (!is_link(mac)) return INVALID_HANDLE_VALUE;
+        read_link(mac, t, sizeof t, len);
+        strcat(wp, LINK_SUFFIX);
     }
-    memset(st, 0, sizeof *st);
-    st->st_mode = S_IFLNK | 0755; st->st_nlink = 1; st->st_uid = UID; st->st_gid = GID;
-    st->st_size = len; st->st_blksize = 4096;
+    WCHAR *w = wide_long(wp);
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    return h;
+}
+static void link_stat(HANDLE h, int64_t len, d_stat64 *st) {   // lstat's answer, and fstat's of a link opened with O_SYMLINK
+    extern uint32_t vfs_data_dev(void);
+    BY_HANDLE_FILE_INFORMATION fi;
+    memset(&fi, 0, sizeof fi);
+    GetFileInformationByHandle(h, &fi);
+    fi.dwFileAttributes = 0;
+    fill_stat(st, &fi, NULL, FD_FILE);
+    st->st_mode = S_IFLNK | 0755; st->st_nlink = 1; st->st_dev = (int32_t)vfs_data_dev();
+    st->st_size = len; st->st_blocks = 0;
+}
+static int lstat_link(const char *mac, d_stat64 *st) {  // 1 = mac is a link (sidecar or NTFS), *st filled
+    char wp[LD_PATH + 16]; int64_t len = 0;
+    HANDLE h = open_link(mac, wp, sizeof wp, &len);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    link_stat(h, len, st);
+    CloseHandle(h);
     return 1;
 }
 
@@ -994,7 +1015,11 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     BY_HANDLE_FILE_INFORMATION fi;
     GetFileInformationByHandle(h, &fi);
     CloseHandle(h);
-    fill_stat(st, &fi, wp, FD_FILE);
+    // by the full path, as an open file's (do_open): a relative one doesn't say it is under the root, and the file had
+    // another device by its path than by its fd. copyfile compares them after its open (cp -Rp: "Bad file descriptor").
+    char full[LD_PATH];
+    DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
+    fill_stat(st, &fi, fn && fn < sizeof full ? full : wp, FD_FILE);
     return 0;
 }
 
@@ -1019,7 +1044,20 @@ static int posix_rename(const WCHAR *from, const WCHAR *to, int replace) {
 static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     int kind, fd;
     char fl[LD_PATH], am[LD_PATH];
-    mac = follow_links(mac_abs(mac, am, sizeof am), fl, sizeof fl);
+    mac = mac_abs(mac, am, sizeof am);
+    if (flags & O_SYMLINK) {                               // a link itself, not what it names (copyfile, lutimes): its stat,
+        char lp[LD_PATH + 16]; int64_t len = 0;            // xattrs and dates by fd; there is nothing in it to read
+        HANDLE h = open_link(mac, lp, sizeof lp, &len);
+        if (h != INVALID_HANDLE_VALUE) {
+            if ((fd = fd_reserve(0)) < 0) { CloseHandle(h); *err = D_EMFILE; return -1; }
+            fdent *l = &fds[fd];
+            l->h = h; l->flags = flags; l->cloexec = (flags & O_CLOEXEC) != 0; l->linklen = len + 1;
+            l->mac_path = _strdup(mac); l->path = _strdup(lp);
+            l->kind = FD_FILE;
+            return fd;
+        }
+    }
+    mac = follow_links(mac, fl, sizeof fl);
     int df = dev_fd(mac);                                  // /dev/fd/N, /dev/stdin...: another fd for N's file
     if (df >= 0) {
         if ((fd = fd_reserve(0)) < 0) { *err = D_EMFILE; return -1; }
@@ -3050,6 +3088,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         /* fall through */
     case 339: {                                            // fstat64
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+        if (e->linklen) { link_stat(e->h, e->linklen - 1, (d_stat64 *)a2); return 1; }
         BY_HANDLE_FILE_INFORMATION fi;
         memset(&fi, 0, sizeof fi);
         if (e->kind == FD_FILE || e->kind == FD_DIR) GetFileInformationByHandle(e->h, &fi);
