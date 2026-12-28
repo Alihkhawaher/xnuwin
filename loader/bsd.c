@@ -1856,9 +1856,11 @@ static int sysctl_cpu(const char *name, void *old, size_t *oldlenp, int *r) {
         { "hw.optional.x86_64", 1, 4 }, { "hw.optional.floatingpoint", 1, 4 }, { "hw.optional.arm64", 0, 4 },
         { "machdep.cpu.address_bits.virtual", 48, 4 }, { "sysctl.proc_native", 1, 4 },
     };
+    // (hw.optional.avx1_0 stays unanswered: told of AVX, the window server also reads machdep.cpu.leaf7_features and
+    // more of a real display driver, and ended at its start in CoreDisplay, CGXOnlineEnabledHardwareDisplayDevices)
     static const struct { const char *n; int leaf, reg, bit; } feat[] = {
         { "mmx", 1, 3, 23 }, { "sse", 1, 3, 25 }, { "sse2", 1, 3, 26 }, { "sse3", 1, 2, 0 }, { "supplementalsse3", 1, 2, 9 },
-        { "sse4_1", 1, 2, 19 }, { "sse4_2", 1, 2, 20 }, { "aes", 1, 2, 25 }, { "avx1_0", 1, 2, 28 }, { "rdrand", 1, 2, 30 },
+        { "sse4_1", 1, 2, 19 }, { "sse4_2", 1, 2, 20 }, { "aes", 1, 2, 25 }, { "rdrand", 1, 2, 30 },
         { "f16c", 1, 2, 29 }, { "fma", 1, 2, 12 }, { "bmi1", 7, 1, 3 }, { "avx2_0", 7, 1, 5 }, { "bmi2", 7, 1, 8 }, { "adx", 7, 1, 19 },
         { "enfstrg", 7, 1, 9 }, { "avx512f", 7, 1, 16 },
     };
@@ -1975,7 +1977,7 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     // TCFURLInfo::BootedROSP decides how it walks paths by it)
     if (!strcmp(name, "vfs.generic.apfs.rosp")) return sysctl_int(old, oldlenp, 1, 4);
     int r;
-    if (sysctl_cpu(name, old, oldlenp, &r)) return r;
+    if (sysctl_cpu(name, old, oldlenp, &r)) { VLOG("sysctl %s: asked\n", name); return r; }
     return D_ENOENT;
 }
 static int sysctl_by_name(const char *name, void *old, size_t *oldlenp) {
