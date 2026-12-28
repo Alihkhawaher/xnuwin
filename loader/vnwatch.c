@@ -7,7 +7,7 @@
 //
 // Windows says nothing of a write until the writer flushes or closes the file, though the file's handle shows it at
 // once. So while regular files are watched, each is also looked at every 250 ms (a look is some 5 us; more than 200
-// files: less often, to stay under half a percent of a core). Watched folders cost nothing while nothing happens.
+// files: less often; 300 files took about 1 % of a core or less). Watched folders cost nothing while nothing happens.
 //
 // One thread per process, started by the first watch, does it all.
 #include "bsd.h"
