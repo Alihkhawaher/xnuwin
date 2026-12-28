@@ -93,6 +93,13 @@ void bsd_audit_set(uint32_t auid, uint32_t asid) {         // and for the childr
     char v[32]; snprintf(v, sizeof v, "%u:%u", auid, asid);
     SetEnvironmentVariableA("XNUWIN_AUDIT", v);
 }
+// A session's flags. Every session here is the Windows user's desktop: AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS |
+// HAS_TTY | HAS_CONSOLE_ACCESS | HAS_AUTHENTICATED. IS_INITIAL (SessionGetInfo's sessionIsRoot) is the system's
+// own session alone, one no user logged in to, as on a Mac: iconservicesagent, told it ran in the root session,
+// refused every user's program, and Finder asked again without end (four processors busy, blank icons)
+static uint64_t audit_flags(uint32_t auid) {
+    return (auid == 0xffffffffu || auid == 0 ? 0x1 : 0) | 0x10 | 0x20 | 0x2000 | 0x4000;
+}
 // setaudit_addr / setauid: xnuwin-server keeps it for the audit tokens, and makes the session (asid -1: a new one)
 static void audit_change(uint32_t auid, uint32_t asid) {
     uint64_t a[3] = { 0, auid, asid }, o[4] = { 0 };
@@ -3756,7 +3763,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             uint8_t *ai = (uint8_t *)a2;
             memset(ai, 0, 36);
             *(uint32_t *)ai = (uint32_t)o[1];
-            *(uint64_t *)(ai + 40) = 0x1 | 0x10 | 0x20 | 0x2000 | 0x4000;
+            *(uint64_t *)(ai + 40) = audit_flags((uint32_t)o[1]);
         }
         return 1;
     case 353: if (a1) *(uint32_t *)a1 = audit_auid(); return 1;   // getauid
@@ -3775,8 +3782,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             uint8_t ai[48] = { 0 };                        // auid, mask, termid, asid (36), flags (u64 at 40)
             *(uint32_t *)ai = audit_auid();
             *(uint32_t *)(ai + 36) = audit_asid();
-            // AU_SESSION_FLAG_IS_INITIAL | HAS_GRAPHIC_ACCESS | HAS_TTY | HAS_CONSOLE_ACCESS | HAS_AUTHENTICATED
-            *(uint64_t *)(ai + 40) = 0x1 | 0x10 | 0x20 | 0x2000 | 0x4000;
+            *(uint64_t *)(ai + 40) = audit_flags(audit_auid());
             memset((void *)a1, 0, (size_t)a2);
             memcpy((void *)a1, ai, (size_t)a2 < sizeof ai ? (size_t)a2 : sizeof ai);
         }

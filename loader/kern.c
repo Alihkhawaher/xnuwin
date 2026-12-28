@@ -471,8 +471,26 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
         int all = 1;
         for (uint64_t q = a; q < end && all;) {
             MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void *)q, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) all = 0;
+            if (!VirtualQuery((void *)q, &mbi, sizeof mbi) || mbi.State == MEM_FREE) all = 0;
             else q = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
+        }
+        // no access asked for: a guard page. libmalloc's guarded mode, which every process has a small chance of starting
+        // in (MallocProbGuard=1: always), puts them in a region that is still only reserved: that failed (no space), and
+        // the program stopped at its start, now and then (QuickLookUIService: "Failed to mprotect guard page")
+        if (all && !cur_prot) {
+            for (uint64_t q = a; q < end;) {
+                MEMORY_BASIC_INFORMATION mbi;
+                DWORD old;
+                if (!VirtualQuery((void *)q, &mbi, sizeof mbi)) return KERN_NO_SPACE;
+                uint64_t e = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
+                if (e > end) e = end;
+                if (mbi.State == MEM_COMMIT) {                 // used before: zeroed, as fresh memory is once it is opened
+                    if (!VirtualProtect((void *)q, e - q, PAGE_READWRITE, &old) && !VirtualProtect((void *)q, e - q, PAGE_WRITECOPY, &old)) return 2;
+                    memset((void *)q, 0, e - q);
+                }
+                q = e;
+            }
+            return mem_protect_none(a, end - a) ? 2 : KERN_SUCCESS;
         }
         if (all) {
             DWORD old;
