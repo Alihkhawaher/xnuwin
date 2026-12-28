@@ -4686,6 +4686,30 @@ static int fview_private(uint64_t addr, uint64_t len, int all) {
 }
 int bsd_fview_writable(uint64_t addr, uint64_t len) { return fview_private(addr, len, 0); }
 int bsd_fview_private(uint64_t addr, uint64_t len) { return fview_private(addr, len, 1); }
+// A section for a memory entry of [addr, addr + size) in a file view (the caller closes it), NULL if it is in none.
+// copy: a new one with what is there now; else the file's own, and addr's offset in it.
+HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off) {
+    HANDLE h = NULL;
+    AcquireSRWLockShared(&fview_lock);
+    for (int i = 0; i < FVIEW_MAX && !h; i++) {
+        fview *f = &fviews[i];
+        if (!f->addr || addr < f->addr || addr >= f->addr + f->len) continue;
+        if (!copy) {
+            *off = f->secoff + (addr - f->addr);
+            DuplicateHandle(GetCurrentProcess(), f->sec, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            break;
+        }
+        uint64_t sz = (size + 0xFFF) & ~0xFFFull, have = f->addr + f->len - addr;
+        h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+        void *v = h ? MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+        if (v) { memcpy(v, (void *)addr, (size_t)(have < sz ? have : sz)); UnmapViewOfFile(v); }
+        else if (h) { CloseHandle(h); h = NULL; }
+        *off = 0;
+        break;
+    }
+    ReleaseSRWLockShared(&fview_lock);
+    return h;
+}
 // MAP_SHARED of a file on the disk. NULL: not possible as a view (past the file's end, or a fixed address within
 // memory that must stay): the caller makes a copy, as before.
 static uint8_t *map_shared_file(fdent *e, uint64_t addr, uint64_t len, int prot, int flags, uint64_t off) {

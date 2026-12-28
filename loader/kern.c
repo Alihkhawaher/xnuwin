@@ -788,13 +788,16 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         big_section("mach_make_memory_entry_64 (new)", sz);
         sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     } else {                           // memory we have: a section's view (see "shared memory"), or made one
-        HANDLE mine = shared_find(addr, &off);
+        HANDLE mine = shared_find(addr, &off), fv = NULL;
+        // memory mapped from a file (iconservicesagent's finished icon, copied to the program that asked)
+        if (!mine) mine = fv = bsd_fview_section(addr, size, (perm & MAP_MEM_VM_COPY) != 0, &off);
         // without MAP_MEM_VM_COPY the entry shares the memory, as XNU's default named entry does (coreservicesd
         // shares a page with each client so: no flag at all)
         if (!mine) mine = make_shareable(addr, !(perm & MAP_MEM_VM_COPY), !(perm & 2), &off);        if (!mine || !DuplicateHandle(GetCurrentProcess(), mine, GetCurrentProcess(), &sec, 0, FALSE, DUPLICATE_SAME_ACCESS)) sec = NULL;
         if (!mine) LOG("mach_make_memory_entry_64: 0x%llx (size 0x%llx, permission 0x%x): not shareable here\n",
                        (unsigned long long)addr, (unsigned long long)size, perm);
-        if (mine && (perm & MAP_MEM_VM_COPY) && !shared_find(addr, &(uint64_t){ 0 })) CloseHandle(mine);   // a copy's own section
+        if (fv) CloseHandle(fv);
+        else if (mine && (perm & MAP_MEM_VM_COPY) && !shared_find(addr, &(uint64_t){ 0 })) CloseHandle(mine);   // a copy's own section
     }
     if (!sec) { mig_error_reply(rcv, reply_port, 4817, KERN_INVALID_ARGUMENT); return 1; }
     uint64_t a[4] = { (uint64_t)(uintptr_t)sec, sz, off, (uint64_t)(perm & 7) }, o = 0;

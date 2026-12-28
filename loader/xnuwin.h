@@ -223,6 +223,7 @@ int bsd_fview_import(const fork_fview *in, int n);
 int bsd_fview_free(uint64_t addr, uint64_t len);
 int bsd_fview_writable(uint64_t addr, uint64_t len);
 int bsd_fview_private(uint64_t addr, uint64_t len);
+HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off);
 
 // xnuwin.c
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);
