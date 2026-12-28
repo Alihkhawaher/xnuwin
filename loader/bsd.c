@@ -191,7 +191,8 @@ static void fd_copy(fdent *dst, const fdent *src) {
     else {
         extern void bsd_kq_retain(struct kqueue_s *);
         if (src->kind == FD_KQUEUE) bsd_kq_retain(src->kq);   // one queue for both
-        dst->priv = NULL;                                  // (a dup'd NECP fd starts with no clients)
+        if (src->kind == FD_FSESTREAM) fse_retain(src->priv);   // one stream for both
+        else dst->priv = NULL;                             // (a dup'd NECP fd starts with no clients)
         dst->vgen = 0;                                     // a watch is on one fd: a dup's close doesn't end it
         DuplicateHandle(GetCurrentProcess(), src->h, GetCurrentProcess(), &dst->h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     }
@@ -703,6 +704,14 @@ static int xa_remove(const char *wp, const char *name) {        // errno
     if (!s) return 22;
     int r = DeleteFileW(s) ? 0 : GetLastError() == ERROR_ACCESS_DENIED ? 1 : 93;
     free(s);
+    if (!r) {                                                  // Windows tells nobody of it: file watches hear of this
+        WCHAR *w = wide_long(wp);                              // when the date it has is set again
+        HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        FILETIME ft;
+        if (h != INVALID_HANDLE_VALUE) { if (GetFileTime(h, NULL, NULL, &ft)) SetFileTime(h, NULL, NULL, &ft); CloseHandle(h); }
+        free(w);
+    }
     return r;
 }
 static int xa_list(const char *wp, char *buf, uint64_t size, int64_t *val) {   // errno; names, each with its NUL
@@ -738,7 +747,7 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     if (kind == FD_CONSOLE || kind == FD_NULL || kind == FD_FSEVENTS) {
         st->st_mode = S_IFCHR | 0666; st->st_rdev = kind == FD_NULL ? 0x3000002 : kind == FD_FSEVENTS ? 0x10000000 : 0x4000000; return;
     }
-    if (kind == FD_PIPE) { st->st_mode = S_IFIFO | 0600; return; }
+    if (kind == FD_PIPE || kind == FD_FSESTREAM) { st->st_mode = S_IFIFO | 0600; return; }
     if (kind == FD_SOCKET) { st->st_mode = 0140000 | 0666; return; }   // S_IFSOCK
     int dir = fi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
     st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
@@ -1050,6 +1059,7 @@ static void fd_close(fdent *e) {
     if (e->kind == FD_VFS) { vfs_release(e->vn); e->h = NULL; }
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
     if (e->kind == FD_NECP) { necp_free(e->priv); e->priv = NULL; }
+    if (e->kind == FD_FSESTREAM) { fse_close(e->priv); e->priv = NULL; }
     if (e->kind == FD_KQUEUE) { extern void bsd_kq_release(struct kqueue_s *); bsd_kq_release(e->kq); e->kq = NULL; }
     if (e->h && e->h != INVALID_HANDLE_VALUE && e - fds > 2) CloseHandle(e->h);
     free(e->path); free(e->mac_path);
@@ -2460,6 +2470,7 @@ static int fd_readable(fdent *e) {
         return GetNumberOfConsoleInputEvents(e->h, &k) && k > 0;
     }
     case FD_FSEVENTS: return 0;
+    case FD_FSESTREAM: return fse_pending(e->priv) > 0;
     case FD_SOCKET: return sock_ready(e) & 1;
     case FD_NECP: return necp_readable(e);
     default: return 1;
@@ -2627,6 +2638,7 @@ int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof) {
         return *data > 0;
     }
     case FD_PTM: case FD_PTS: case FD_CONSOLE: case FD_NECP: if (fd_readable(t)) { *data = 1; return 1; } return 0;
+    case FD_FSESTREAM: return (*data = fse_pending(t->priv)) > 0;
     default: return 0;
     }
 }
@@ -2801,6 +2813,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         mem_prepare((uint64_t)a2, (uint64_t)a3, 1);        // Windows writes it: lazy pages, the shared cache's data (mem.c)
         if (e->kind == FD_DIR) { *err = D_EISDIR; return 1; }
         if (e->kind == FD_NULL) return 1;
+        if (e->kind == FD_FSESTREAM) { int64_t r = fse_read(e->priv, (e->flags & O_NONBLOCK) != 0, (uint8_t *)a2, (uint64_t)a3, err); if (r >= 0) *val = r; return 1; }
         DWORD got = 0;
         OVERLAPPED o, *po = NULL;
         if (n == 153 || n == 414) { memset(&o, 0, sizeof o); o.Offset = (DWORD)a4; o.OffsetHigh = (DWORD)((uint64_t)a4 >> 32); po = &o; }
@@ -2981,23 +2994,16 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             VLOG("ioctl 0x%x on a socket: not supported\n", req);
             *err = D_ENOTTY; return 1;
         }
-        // /dev/fsevents (coreservicesd's file-ID tree needs it): FSEVENTS_CLONE gives a stream of events as an
-        // fd, here a pipe whose write end stays open, so a read waits for events that never come (file changes
-        // are not reported yet). Its other ioctls, and the stream's (group 's'), are accepted.
+        // /dev/fsevents (fseventsd, and coreservicesd's file-ID tree): FSEVENTS_CLONE gives a stream of file changes
+        // as an fd (fsevents.c)
         if (e->kind == FD_FSEVENTS && req == 0x80187301u) {   // FSEVENTS_CLONE: _IOW('s', 1, fsevent_clone_args)
-            HANDLE rh, wh;
-            if (!a3 || !CreatePipe(&rh, &wh, NULL, 65536)) { *err = D_EINVAL; return 1; }
-            AcquireSRWLockExclusive(&fd_lock);
-            int cfd = fd_alloc(0);
-            if (cfd >= 0) { memset(&fds[cfd], 0, sizeof fds[cfd]); fds[cfd].kind = FD_PIPE; fds[cfd].h = rh; }
-            ReleaseSRWLockExclusive(&fd_lock);
-            if (cfd < 0) { CloseHandle(rh); CloseHandle(wh); *err = D_EMFILE; return 1; }
-            *(int32_t *)*(uint64_t *)(a3 + 16) = cfd;          // fsevent_clone_args.fd (after event_list, num_events, depth)
-            return 1;                                          // wh: kept, so the stream never ends
+            *err = a3 ? fse_clone((const uint8_t *)a3) : D_EINVAL;
+            return 1;
         }
         if (e->kind == FD_FSEVENTS) return 1;
-        if (e->kind == FD_PIPE && ((req >> 8) & 0xff) == 's') {   // a stream's FSEVENTS_* ioctls
-            if (req == 0x40087367u && a3) *(uint64_t *)a3 = 1;      // FSEVENTS_GET_CURRENT_ID
+        if (e->kind == FD_FSESTREAM) {
+            if (req == FIONREAD) *(int32_t *)a3 = fse_pending(e->priv);
+            else *err = fse_ioctl(e->priv, req, a3);
             return 1;
         }
         if (req == FIONREAD && e->kind != FD_CONSOLE) {

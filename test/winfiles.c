@@ -113,6 +113,7 @@ static void t_watchfile(void) {
     sys(200, S("/private/w/a"), 1, 0, 0, 0, 0); expect(kq, a, 2 | 8, "truncate");
     sys(15, S("/private/w/a"), 0600, 0, 0, 0, 0); expect(kq, a, 8, "chmod");
     sys(236, S("/private/w/a"), S("user.x"), S("v"), 1, 0, 0); expect(kq, a, 8, "setxattr");
+    sys(238, S("/private/w/a"), S("user.x"), 0, 0, 0, 0); expect(kq, a, 8, "removexattr");
     sys(9, S("/private/w/a"), S("/private/w/a2"), 0, 0, 0, 0); expect(kq, a, 0x10, "link");
     sys(10, S("/private/w/a2"), 0, 0, 0, 0, 0); expect(kq, a, 0x10, "unlink its other name");
     sys(128, S("/private/w/a"), S("/private/w/b"), 0, 0, 0, 0); expect(kq, a, 0x20, "rename in the folder");
@@ -166,7 +167,101 @@ static void t_watchflags(void) {
     sys(6, o, 0, 0, 0, 0, 0); sys(6, f, 0, 0, 0, 0, 0); sys(6, kq, 0, 0, 0, 0, 0);
 }
 
-static const struct { const char *name; void (*fn)(void); } tests[] = { { "copy", t_copy }, { "watchfile", t_watchfile }, { "watchdir", t_watchdir }, { "watchflags", t_watchflags } };
+// ---- /dev/fsevents ----
+// what the stream tells within ms: "type path[>path] " each, sorted as they come; checks each record's form
+static char *told(int64_t fd, int ms, int compact) {
+    static char s[16384]; static uint8_t b[65536];
+    s[0] = 0;
+    int bad = 0;
+    for (ULONGLONG end = GetTickCount64() + (ULONGLONG)ms;;) {
+        int64_t n = sys(3, fd, S(b), sizeof b, 0, 0, 0);
+        if (n < 0) { if (last_err != 35 || GetTickCount64() > end) break; Sleep(10); continue; }
+        for (int64_t o = 0; o < n;) {
+            int32_t type = *(int32_t *)(b + o); o += 8;
+            sprintf(s + strlen(s), "%d", type);
+            int paths = 0, info = 0;
+            for (;;) {
+                uint16_t k = *(uint16_t *)(b + o); o += 2;
+                if (k == 0xb33f) break;
+                uint16_t l = *(uint16_t *)(b + o); o += 2;
+                if (k == 2) { const char *p = (char *)b + o; if (p[l - 1] || strncmp(p, "/System/Volumes/Data/", 21)) bad = 1; else sprintf(s + strlen(s), "%c%s", paths++ ? '>' : ' ', p + 20); }
+                if (k == 12) { info++; if (l != 24 || !*(uint64_t *)(b + o) || *(uint32_t *)(b + o + 8) != 0x1000002) bad = 1; }
+                if (k == 7 && l == 8) info++;
+                if (k > 12 || o + l > n) { bad = 1; break; }
+                o += l;
+            }
+            if (type != 999 && !info) bad = 1;
+            strcat(s, " ");
+            if (bad) break;
+        }
+        if (bad) break;
+    }
+    (void)compact;
+    for (char *q = strstr(s, " "); q && (q = strchr(q + 1, ' ')); ) {   // the same twice in a row (one change, told in two parts): once
+        size_t l = (size_t)(q + 1 - s);
+        while (l && !strncmp(s, s + l, l)) memmove(s + l, s + 2 * l, strlen(s + 2 * l) + 1);
+        break;
+    }
+    if (bad) strcat(s, "BAD RECORD");
+    return s;
+}
+static void says(int64_t fd, const char *want, const char *what) {
+    char *g = told(fd, 400, 1);
+    check(!strcmp(g, want), "%s: \"%s\"%s%s%s", what, g, strcmp(g, want) ? ", want \"" : "", strcmp(g, want) ? want : "", strcmp(g, want) ? "\"" : "");
+}
+static int64_t fs_clone(const int8_t *list, int n, int depth) {
+    int32_t c = -1; int64_t dev = sys(5, S("/dev/fsevents"), 0, 0, 0, 0, 0);
+    struct { const int8_t *l; int32_t n, d; int32_t *fd; } a = { list, n, depth, &c };
+    int64_t r = sys(54, dev, 0x80187301, S(&a), 0, 0, 0);
+    sys(6, dev, 0, 0, 0, 0, 0);
+    if (r) return -1;
+    int32_t one = 1; sys(54, c, 0x8004667e, S(&one), 0, 0, 0);   // FIONBIO
+    return c;
+}
+static void t_fsevents(void) {
+    sys(136, S("/private"), 0755, 0, 0, 0, 0); sys(136, S("/private/e"), 0755, 0, 0, 0, 0);
+    int8_t all[16]; memset(all, 1, sizeof all);
+    int64_t s = fs_clone(all, 16, 4096); int32_t one = 1;
+    check(s >= 0, "clone: fd %lld (errno %d)", (long long)s, last_err);
+    check(sys(54, s, 0x80047365, S(&one), 0, 0, 0) == 0, "compact events");
+    says(s, "", "nothing done");
+    mk("/private/e/a", ""); says(s, "0 /private/e/a ", "a file made");
+    int64_t f = sys(5, S("/private/e/a"), 1 | 8, 0, 0, 0, 0); put(f, "two"); sys(6, f, 0, 0, 0, 0, 0); says(s, "4 /private/e/a ", "written");
+    sys(15, S("/private/e/a"), 0600, 0, 0, 0, 0); says(s, "2 /private/e/a ", "chmod");
+    sys(236, S("/private/e/a"), S("user.x"), S("v"), 1, 0, 0); says(s, "9 /private/e/a ", "setxattr");
+    sys(238, S("/private/e/a"), S("user.x"), 0, 0, 0, 0); says(s, "2 /private/e/a ", "removexattr");
+    sys(128, S("/private/e/a"), S("/private/e/b"), 0, 0, 0, 0); says(s, "3 /private/e/a>/private/e/b ", "rename");
+    mk("/private/e/c", ""); says(s, "0 /private/e/c ", "another");
+    sys(128, S("/private/e/c"), S("/private/e/b"), 0, 0, 0, 0); says(s, "3 /private/e/c>/private/e/b ", "renamed over the first");
+    sys(136, S("/private/e/d"), 0755, 0, 0, 0, 0); says(s, "7 /private/e/d ", "a folder made");
+    sys(128, S("/private/e/b"), S("/private/e/d/b"), 0, 0, 0, 0); says(s, "3 /private/e/b>/private/e/d/b ", "moved into it");
+    sys(57, S("b"), S("/private/e/l"), 0, 0, 0, 0); says(s, "0 /private/e/l ", "a link made");
+    sys(10, S("/private/e/l"), 0, 0, 0, 0, 0); says(s, "1 /private/e/l ", "a link removed");
+    sys(10, S("/private/e/d/b"), 0, 0, 0, 0, 0); says(s, "1 /private/e/d/b ", "a file removed");
+    sys(137, S("/private/e/d"), 0, 0, 0, 0, 0); says(s, "1 /private/e/d ", "a folder removed");
+    sys(6, s, 0, 0, 0, 0, 0);
+}
+static void t_fsqueue(void) {
+    sys(136, S("/private"), 0755, 0, 0, 0, 0); sys(136, S("/private/e"), 0755, 0, 0, 0, 0);
+    int8_t some[16]; memset(some, 1, sizeof some); some[4] = 0;
+    int64_t s = fs_clone(some, 16, 256); DWORD h0, h1; char p[64];
+    mk("/private/e/x", "text"); says(s, "0 /private/e/x ", "events not asked for are left out (and the long form)");
+    int64_t kq = sys(362, 0, 0, 0, 0, 0, 0); kev c = { (uint64_t)s, -1, 1, 0, 0, 0 }, e[2];
+    check(kq_ms(kq, &c, 1, e, 2, 200) == 0, "kqueue: nothing to read");
+    mk("/private/e/y", ""); check(kq_ms(kq, NULL, 0, e, 2, 1000) == 1 && e[0].data > 0, "kqueue: %lld bytes to read", (long long)e[0].data);
+    told(s, 50, 0);
+    for (int i = 0; i < 400; i++) { snprintf(p, sizeof p, "/private/e/n%d", i); mk(p, ""); }
+    Sleep(300);
+    char *g = told(s, 300, 0); int n = 0; for (char *q = g; *q; q++) n += *q == ' ';
+    check(!strncmp(g, "999 ", 4) && strstr(g, "BAD") == NULL, "a full queue of 256: starts \"%.24s\", %d spaces", g, n);
+    uint8_t small[100]; check(sys(3, s, S(small), 100, 0, 0, 0) == -1 && last_err == 22, "a small buffer: errno %d", last_err);
+    int64_t d = sys(41, s, 0, 0, 0, 0, 0); sys(6, s, 0, 0, 0, 0, 0);
+    mk("/private/e/z", ""); says(d, "0 /private/e/z ", "a dup goes on when the first is closed");
+    GetProcessHandleCount(GetCurrentProcess(), &h0); sys(6, d, 0, 0, 0, 0, 0); Sleep(200); GetProcessHandleCount(GetCurrentProcess(), &h1);
+    check(h1 < h0, "closed: %lu handles, %lu before", h1, h0);
+}
+
+static const struct { const char *name; void (*fn)(void); } tests[] = { { "copy", t_copy }, { "watchfile", t_watchfile }, { "watchdir", t_watchdir }, { "watchflags", t_watchflags }, { "fsevents", t_fsevents }, { "fsqueue", t_fsqueue } };
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "winfiles FOLDER [test ...]\n"); return 2; }
     SetEnvironmentVariableA("XNUWIN_NO_MOUNTS", "1");
