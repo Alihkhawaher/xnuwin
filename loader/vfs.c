@@ -323,7 +323,7 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
         r->err = (int)ret;
         free(out);
         if (r->root && r->err == D_ENOENT && ntfs_attr(r->path) != INVALID_FILE_ATTRIBUTES) {   // a folder only on NTFS
-            r->mid = 0; r->root = 0;
+            r->mid = 0; r->root = 0; r->err = 0;
             return 0;
         }
         return 1;
