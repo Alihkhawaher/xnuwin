@@ -474,12 +474,15 @@ static HANDLE shared_find(uint64_t addr, uint64_t *off) {   // the section under
     return h;
 }
 
-// A view of section sec (offset off, size bytes) at *addrp, or anywhere (64 KB aligned)
+// A view of section sec (offset off, size bytes) at *addrp, or anywhere (64 KB aligned). Code is shared so too: OpenGL's software renderer gets
+// what it runs from CVMServer (Chess crashed at its first glEnd), so memory made to be shared may be mapped to run
 static int64_t map_section(HANDLE sec, uint64_t off, uint64_t size, uint64_t *addrp, int anywhere, int prot) {
     DWORD access = (prot & VM_PROT_WRITE) ? FILE_MAP_WRITE : FILE_MAP_READ;
     uint64_t in = anywhere ? off & 0xFFFF : 0;             // Windows maps from a multiple of 64 KB: from the one before
     off -= in;
-    void *p = place_map(sec, access, off, (SIZE_T)(size + in), anywhere ? NULL : (void *)*addrp);
+    void *at = anywhere ? NULL : (void *)*addrp, *p = NULL;
+    if (prot & VM_PROT_EXECUTE) p = place_map(sec, access | FILE_MAP_EXECUTE, off, (SIZE_T)(size + in), at);
+    if (!p) p = place_map(sec, access, off, (SIZE_T)(size + in), at);        // (a file's section may not allow it)
     if (!p) return KERN_NO_SPACE;
     *addrp = (uint64_t)p + in;
     return KERN_SUCCESS;
@@ -504,7 +507,7 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
     if (((uint32_t)flags >> 24) == VM_MEMORY_GENEALOGY && mask <= 0xFFFF) {   // to be shared: a section (see above)
         uint64_t sz = (size + 0xFFF) & ~0xFFFull;
         big_section("mach_vm_map (to be shared)", sz);
-        HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+        HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
         if (!sec) return KERN_NO_SPACE;
         int64_t kr = map_section(sec, 0, sz, addrp, (flags & VM_FLAGS_ANYWHERE) != 0, VM_PROT_READ | VM_PROT_WRITE);
         if (kr) { CloseHandle(sec); return kr; }
@@ -622,7 +625,7 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         ReleaseSRWLockExclusive(&last_lk);
     }
     big_section("memory made shareable", sz);
-    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     uint8_t *tmp = sec ? place_map(sec, FILE_MAP_WRITE, 0, (SIZE_T)sz, NULL) : NULL;
     if (!tmp) { if (sec) CloseHandle(sec); return NULL; }
     if (!share) memcpy(tmp, (void *)base, (size_t)sz);
@@ -1039,7 +1042,7 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
     uint64_t sz = (size + 0xFFF) & ~0xFFFull;
     if (perm & MAP_MEM_NAMED_CREATE) {  // new memory, not mapped yet
         big_section("mach_make_memory_entry_64 (new)", sz);
-        sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+        sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     } else {                           // memory we have: a section's view (see "shared memory"), or made one
         HANDLE mine = shared_find(addr, &off), fv = NULL;
         // memory mapped from a file (iconservicesagent's finished icon, copied to the program that asked)
