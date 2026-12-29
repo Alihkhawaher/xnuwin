@@ -28,7 +28,8 @@
 #include "../common/timeres.h"
 
 static int verbose;
-#define LOG(...)  do { fprintf(stderr, "[xnuwin-server] " __VA_ARGS__); fflush(stderr); } while (0)
+#include "../common/logline.h"
+#define LOG(...)  log_line("[xnuwin-server] " __VA_ARGS__)
 #define VLOG(...) do { if (verbose) LOG(__VA_ARGS__); } while (0)
 
 // ---- Mach constants -----------------------------------------------------------
@@ -407,7 +408,7 @@ static void port_kill(port *p) {
         m->data[28 + 10] = PORT_RECEIVE; m->data[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
         m->rights = calloc(1, sizeof *m->rights); m->rights[0] = (right){ p, PORT_RECEIVE }; m->nrights = 1;
         m->local_type = PORT_SEND_ONCE;
-        VLOG("port-destroyed notification (op %u of pid %lu): port %p goes to port %p\n", cur_op, cur_pid, (void *)p, (void *)n);
+        VLOG("port-destroyed notification (op %u of pid %lu): port %p goes to port %p\n", l_op, l_pid, (void *)p, (void *)n);
         enqueue(n, m);
         return;
     }
@@ -647,6 +648,7 @@ static int trace_names;
 static __thread int tr_want;
 static __thread int32_t tr_holder, tr_sender;
 static __thread char tr_svc[64], tr_rsvc[64];
+static int audittrace;                 // XNUWIN_AUDITTRACE: audit sessions given out, taken and used
 
 static int msg_send(task *t, const uint8_t *msg, uint32_t size, const uint8_t *ool, uint32_t oollen) {
     if (size < sizeof(mach_msg_header_t) || (size & 3)) return MACH_SEND_MSG_TOO_SMALL;
@@ -882,6 +884,14 @@ static int msg_receive(task *t, uint32_t name, uint32_t option, uint32_t rcv_siz
         int32_t auid = k ? uid : m->sender_auid, asid = k ? 100000 : m->sender_asid;
         int32_t ruid = k ? uid : m->sender_ruid;
         int32_t tok[8] = { auid, uid, gid, ruid, gid, m->sender_pid, asid, 1 };
+        if (audittrace && t->uid == 88 && !k && asid != 100000) {   // XNUWIN_AUDITTRACE: who, outside the login, talks to WindowServer
+            static int32_t seen[64]; static int nseen; int i = 0;
+            while (i < nseen && seen[i] != m->sender_pid) i++;
+            if (i == nseen && nseen < 64) {
+                SYSTEMTIME st; GetLocalTime(&st); seen[nseen++] = m->sender_pid;
+                LOG("audit: %02d:%02d:%02d mac pid %d (uid %d, asid %d) to user 88's pid %lu: id %d on %s\n", st.wHour, st.wMinute, st.wSecond, m->sender_pid, uid, asid, t->pid, ((const mach_msg_header_t *)out)->msgh_id, p->svc);
+            }
+        }
         memcpy(trailer + 5, tok, sizeof tok);
     }
     // the receive port's context (mach_port_construct's guard): libdispatch finds an async reply's object by it
@@ -1667,7 +1677,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
         l_lock();
         task *t = c->t;
         if (q->op != OP_HELLO && (!t || t->dead)) r.ret = KERN_TERMINATED;
-        else switch (cur_op = q->op, cur_pid = t ? t->pid : 0, q->op) {
+        else switch (q->op) {
         case OP_HELLO: {
             t = c->t = task_for_pid(pid);
             if (q->a[1] && t->mac_pid != (DWORD)q->a[1]) {          // args: thread port, macOS pid (0: the Windows pid)
@@ -1718,6 +1728,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 uint32_t asid = (uint32_t)q->a[2];
                 if (asid == 0xffffffffu) asid = ++last_asid;                  // AU_ASSIGN_ASID
                 else if (asid && asid > last_asid && asid < 0x7fffffff) last_asid = asid;
+                if (audittrace) LOG("audit: pid %lu (mac %lu) sets auid %d asid %d -> %u\n", t->pid, t->mac_pid, (int)t->auid, (int)(uint32_t)q->a[2], asid ? asid : t->asid);
                 if (asid) t->asid = asid;
                 struct asess *s = audit_session(t->asid, t->auid, 1);
                 if (s) s->auid = t->auid;                  // a login names its session's user (setaudit_addr)
@@ -1732,6 +1743,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 if (!e || e->p->ko != KO_SESSION) { r.ret = KERN_INVALID_ARGUMENT; break; }
                 struct asess *s = audit_session(e->p->sess_asid, 0, 0);
                 t->asid = e->p->sess_asid;
+                if (audittrace) LOG("audit: pid %lu (mac %lu) joins asid %u\n", t->pid, t->mac_pid, t->asid);
                 if (s) { t->auid = s->auid; t->auid_set = 1; }
                 r.o[0] = t->asid; r.o[1] = t->auid_set ? t->auid : t->uid;
             } else if (q->a[0] == 4) { // a session by id (auditon A_GETSINFO_ADDR) -> o[1] its audit user
@@ -2010,6 +2022,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 else if (which == 200 && p && p->ko == KO_SESSION) {   // PSPA_AU_SESSION: it starts in that session
                     struct asess *s = audit_session(p->sess_asid, 0, 0);
                     child->asid = p->sess_asid;
+                    if (audittrace) LOG("audit: pid %lu (mac %lu) starts pid %lu in asid %u\n", t->pid, t->mac_pid, child->pid, p->sess_asid);
                     if (s) { child->auid = s->auid; child->auid_set = 1; }
                 }
             }
@@ -2246,6 +2259,7 @@ static DWORD WINAPI watchdog(LPVOID p) {
 }
 
 int main(int argc, char **argv) {
+    audittrace = getenv("XNUWIN_AUDITTRACE") != NULL;
     timer_resolution_1ms();            // mk_timers (threadpool timers) to the millisecond: common/timeres.h
     const char *root = NULL;           // --root: the macOS root of the loader that started us
     if (getenv("XNUWIN_TRACE_DIR")) trace_names = 1;
