@@ -698,6 +698,62 @@ static int local_vm_copy(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, u
     mig_error_reply(rcv, reply_port, id, kr);
     return 1;
 }
+// mach_vm_region (4816, and vm_region_64, 3824: the same layout here) of this task, VM_REGION_BASIC_INFO_64 (9): the
+// region at the address or the next one after it. CoreAnimation asks it of an image's memory before it shares that with
+// WindowServer (CA::Render::Shmem::new_shmem), and shares nothing when it fails: the wallpaper stayed empty. A lazy
+// region (mem.c) is its protection whether touched yet or not. Read-only for good is what Windows won't make writable:
+// a view of a file or a section made without write access.
+extern uint32_t mem_lazy_prot(uint64_t a);
+static int win_to_vm_prot(DWORD p) {
+    if (p & PAGE_GUARD) return 0;
+    switch (p & 0xff) {
+    case PAGE_READONLY: return 1;
+    case PAGE_READWRITE: case PAGE_WRITECOPY: return 3;
+    case PAGE_EXECUTE: return 4;
+    case PAGE_EXECUTE_READ: return 5;
+    case PAGE_EXECUTE_READWRITE: case PAGE_EXECUTE_WRITECOPY: return 7;
+    }
+    return 0;
+}
+static int region_at(uint64_t a, MEMORY_BASIC_INFORMATION *m, int *prot) {   // 0: nothing is mapped there (m says how far)
+    if (!VirtualQuery((void *)(uintptr_t)a, m, sizeof *m)) { m->RegionSize = 0; return 0; }
+    uint32_t lz = m->State == MEM_FREE ? 0 : m->State == MEM_RESERVE ? mem_lazy_prot(a) : 0;
+    *prot = win_to_vm_prot(m->State == MEM_RESERVE ? lz : m->Protect);
+    return m->State != MEM_FREE;
+}
+static int local_vm_region(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, uint32_t rcv_size, uint32_t option) {
+    const mach_msg_header_t *h = (const void *)msg;
+    int id = h->msgh_id;
+    if ((id != 4816 && id != 3824) || !(option & MACH_SEND_MSG) || !(option & MACH_RCV_MSG) || send_size < 48 || rcv_size < 104 ||
+        h->msgh_remote_port != (task_port_name ? task_port_name : 0x103)) return 0;
+    uint64_t a = *(const uint64_t *)(msg + 32) & ~0xFFFull;
+    if (*(const int32_t *)(msg + 40) != 9 || *(const uint32_t *)(msg + 44) < 9) { mig_error_reply(rcv, h->msgh_local_port, id, 4); return 1; }
+    uint32_t reply_port = h->msgh_local_port;
+    MEMORY_BASIC_INFORMATION m;
+    int prot = 0, p2;
+    while (!region_at(a, &m, &prot)) {
+        if (!m.RegionSize) { mig_error_reply(rcv, reply_port, id, 1); return 1; }     // KERN_INVALID_ADDRESS: none left
+        a = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
+    }
+    uint64_t base = (uint64_t)(uintptr_t)m.BaseAddress, end = base + m.RegionSize;
+    void *ab = m.AllocationBase; DWORD ap = m.AllocationProtect, type = m.Type;
+    while (region_at(end, &m, &p2) && m.AllocationBase == ab && p2 == prot) end = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
+    uint64_t size = end - base;
+    memset(rcv, 0, 104);
+    mach_msg_header_t *r = (void *)rcv;
+    r->msgh_bits = MACH_MSGH_BITS_COMPLEX | 0x12; r->msgh_size = 104; r->msgh_local_port = reply_port; r->msgh_id = id + 100;
+    *(uint32_t *)(rcv + 24) = 1;                                   // one descriptor: the object's name, none
+    rcv[28 + 10] = 17; rcv[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+    *(uint32_t *)(rcv + 44) = 1;                                   // NDR
+    memcpy(rcv + 48, &base, 8); memcpy(rcv + 56, &size, 8);
+    *(uint32_t *)(rcv + 64) = 9;
+    int32_t *i = (int32_t *)(rcv + 68);                            // vm_region_basic_info_64, packed to 4
+    i[0] = prot;
+    i[1] = type == MEM_MAPPED && (win_to_vm_prot(ap) & 3) == 1 ? win_to_vm_prot(ap) : 7;
+    i[2] = 1;                                                      // VM_INHERIT_COPY
+    i[3] = type == MEM_MAPPED;                                     // shared
+    return 1;
+}
 // task_info(mach_task_self(), TASK_DYLD_INFO (17)): dyld's all_image_infos, which dyld gave the kernel at its start
 // (proc_info PROC_INFO_CALL_SET_DYLD_IMAGES: bsd.c keeps it). Answered here: {u64 address, u64 size, int format}.
 // libpas (WebKit's allocator) asserts it succeeds, to see whether libSystem is up (all_image_infos+0x19).
@@ -737,6 +793,7 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
     if (local_iokit_map(b, msg, send_size, rcv, rcv_size, option)) return 1;
     if (local_vm_remap(msg, send_size, rcv, rcv_size, option)) return 1;
     if (local_vm_copy(msg, send_size, rcv, rcv_size, option)) return 1;
+    if (local_vm_region(msg, send_size, rcv, rcv_size, option)) return 1;
     if ((h->msgh_id != 4811 && h->msgh_id != 4817) || !(option & MACH_SEND_MSG) || !(option & MACH_RCV_MSG) ||
         rcv_size < (h->msgh_id == 4811 ? 44u : 56u) ||
         h->msgh_remote_port != (task_port_name ? task_port_name : 0x103)) return 0;

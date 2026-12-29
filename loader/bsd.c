@@ -1505,7 +1505,14 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
 #define A_CMN_DOCUMENT_ID 0x100000u
 #define A_CMN_ADDEDTIME 0x10000000u
 #define A_CMN_DATA_PROTECT_FLAGS 0x40000000u
-#define A_CMN_KNOWN (A_CMN_NAME | A_CMN_DEVID | A_CMN_FSID | A_CMN_OBJTYPE | A_CMN_OBJID | A_CMN_OBJPERMANENTID | \
+// An ACL and the owner's and group's UUIDs: a file without them just doesn't return them (XNU's attr_pack_common), and
+// an ACL kept here (acl_set) isn't told this way yet. Refusing the whole call lost files: NSFileManager's replaceItemAtURL,
+// how apps and LaunchServices save, asks for them, and on the error removes the old file and never moves the new one in.
+#define A_CMN_EXTENDED_SECURITY 0x00400000u
+#define A_CMN_UUID 0x00800000u
+#define A_CMN_GRPUUID 0x01000000u
+#define A_CMN_ABSENT (A_CMN_EXTENDED_SECURITY | A_CMN_UUID | A_CMN_GRPUUID)
+#define A_CMN_KNOWN (A_CMN_ABSENT | A_CMN_NAME | A_CMN_DEVID | A_CMN_FSID | A_CMN_OBJTYPE | A_CMN_OBJID | A_CMN_OBJPERMANENTID | \
                      A_CMN_CRTIME | A_CMN_MODTIME | A_CMN_CHGTIME | \
                      A_CMN_ACCTIME | A_CMN_OWNERID | A_CMN_GRPID | A_CMN_ACCESSMASK | A_CMN_FLAGS | A_CMN_FILEID | \
                      A_CMN_GEN_COUNT | A_CMN_DOCUMENT_ID | A_CMN_ADDEDTIME | A_CMN_DATA_PROTECT_FLAGS | \
@@ -1790,6 +1797,11 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
         uint32_t m = st->st_mode;
         PUT4(UID == 0 ? 7u : st->st_uid == UID ? (m >> 6) & 7 : m & 7);
     }
+    if (inval) {                                          // packed all the same, not marked returned
+        if (cmn & A_CMN_EXTENDED_SECURITY) PUT8(8);       // an empty attrreference_t, just after itself
+        if (cmn & A_CMN_UUID) { memset(ent + o, 0, 16); o += 16; }
+        if (cmn & A_CMN_GRPUUID) { memset(ent + o, 0, 16); o += 16; }
+    }
     if (cmn & A_CMN_FILEID) PUT8(st->st_ino);
     if (cmn & A_CMN_PARENTID) PUT8(st->st_ino == 2 ? 1 : attr_parent ? attr_parent : st->st_ino);   // a volume root: 1, as APFS
     uint32_t path_ref = 0;
@@ -1838,7 +1850,7 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     }
     o = (o + attr_align - 1) & ~(attr_align - 1);
     if (ret) {
-        ret[0] = cmn & ~A_CMN_ERROR;
+        ret[0] = cmn & ~(A_CMN_ERROR | A_CMN_ABSENT);
         ret[2] = is_dir ? dirb : 0;
         ret[3] = is_dir ? 0 : file;
         ret[4] = ext;
@@ -3883,6 +3895,46 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (!*err) fds_renamed(w1, w2, from, to);
         if (!*err && path_present(old)) { WCHAR *o = wide_long(old); DeleteFileW(o); free(o); }
         free(x); free(y);
+        return 1;
+    }
+    case 284: {                                            // access_extended(descriptors, size, results, uid): accessx_np
+        // {u32 name offset (0: the file before's), int mode, int pad[2]} each, the names after them; an errno for each.
+        // The finer modes than access's: write kinds (append, attributes, xattrs) as W_OK, reading ones as R_OK, delete
+        // as writing in the folder. NSFileManager's replaceItemAtURL asks before it swaps a saved file in.
+        const uint8_t *in = (const uint8_t *)a1;
+        int32_t *out = (int32_t *)a3;
+        uint64_t size = (uint64_t)a2, max = size ? (size - 1) / 16 : 0;
+        const char *name = NULL;
+        if (!in || !out || size <= 16 || size > 1 << 20) { *err = D_EINVAL; return 1; }
+        for (uint64_t i = 0; i < max; i++) {
+            uint32_t off = *(const uint32_t *)(in + 16 * i), m = *(const uint32_t *)(in + 16 * i + 4);
+            if (off) {
+                if (off >= size || !memchr(in + off, 0, size - off)) { *err = D_EINVAL; return 1; }
+                if (off / 16 < max) max = off / 16;
+                name = (const char *)in + off;
+            }
+            if (!name) { *err = D_EINVAL; return 1; }
+            int mode = (int)(m & 7), e = 0; int64_t v = 0;
+            if (m & (0x200 | 0x8000 | 0x20000 | 0x80000)) mode |= 4;                               // read; attributes, xattrs, permissions
+            if (m & (0x400 | 0x2000 | 0x4000 | 0x10000 | 0x40000)) mode |= 2;                      // write, append, remove from the folder; ...
+            if (m & 0x800) mode |= 1;
+            bsd_syscall(33, (int64_t)name, mode, 0, 0, 0, 0, &v, &e);
+            if (!e && (m & 0x1000)) {                                                              // delete it
+                char par[LD_PATH]; snprintf(par, sizeof par, "%s", name);
+                size_t l = strlen(par);
+                while (l > 1 && par[l - 1] == '/') par[--l] = 0;
+                char *sl = strrchr(par, '/');
+                if (!sl) strcpy(par, "."); else if (sl == par) par[1] = 0; else *sl = 0;
+                bsd_syscall(33, (int64_t)par, 3, 0, 0, 0, 0, &v, &e);
+            }
+            if (!e && (m & (0x100000 | 0x200000)) && UID) {                                        // its permissions, its owner: the owner's
+                d_stat64 st;
+                bsd_syscall(338, (int64_t)name, (int64_t)&st, 0, 0, 0, 0, &v, &e);
+                if (!e && st.st_uid != UID) e = 1;                                                 // EPERM
+            }
+            out[i] = e;
+        }
+        *val = 0;
         return 1;
     }
     case 57: case 474: {                                   // symlink(target, path) / symlinkat(target, fd, path)
