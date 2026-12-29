@@ -226,7 +226,7 @@ vnw *vnw_add(int64_t fd, int *err) {
     HANDLE h = INVALID_HANDLE_VALUE;
     if (e->kind == FD_FILE || e->kind == FD_DIR) {
         // opened again: a look through the fd's own handle would wait for a read or write under way on it
-        h = ReOpenFile(e->h, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS | (e->linklen ? FILE_FLAG_OPEN_REPARSE_POINT : 0));
+        h = ReOpenFile(e->h, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS);
         if (h == INVALID_HANDLE_VALUE && !DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return NULL;
     } else if (e->kind == FD_VFS && e->mac_path) {         // a system folder: what is put over it is on NTFS
         char wp[LD_PATH]; WCHAR w[LD_PATH + 8] = L"\\\\?\\";

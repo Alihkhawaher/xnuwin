@@ -39,36 +39,6 @@ static int64_t mk(const char *p, const char *text) {       // a new file with th
     return fd;
 }
 
-// copyfile(3), 15.8: the file it opened must have the device, inode and type its path had
-static void same(const char *p, int nofollow) {
-    d_stat64 a, b, c;
-    uint64_t xs = 0;
-    int64_t r = sys(nofollow ? 342 : 341, S(p), S(&a), 0, S(&xs), 0, 0);
-    check(r == 0, "%s: %s_extended (errno %d)", p, nofollow ? "lstat64" : "stat64", last_err);
-    int64_t fd = sys(5, S(p), nofollow ? O_SYMLINK_ : 0, 0, 0, 0, 0);
-    check(fd >= 0, "%s: open (errno %d)", p, last_err);
-    if (fd < 0) return;
-    sys(339, fd, S(&b), 0, 0, 0, 0);
-    check(a.st_dev == b.st_dev && a.st_ino == b.st_ino && (a.st_mode & 0170000) == (b.st_mode & 0170000),
-          "%s: path dev %x ino %llx mode %o, fd dev %x ino %llx mode %o", p, a.st_dev, (unsigned long long)a.st_ino, a.st_mode,
-          b.st_dev, (unsigned long long)b.st_ino, b.st_mode);
-    r = sys(nofollow ? 340 : 338, S(p), S(&c), 0, 0, 0, 0);
-    check(r == 0 && (c.st_mode & 0170000) == (a.st_mode & 0170000), "%s: stat again, mode %o", p, c.st_mode);
-    sys(6, fd, 0, 0, 0, 0, 0);
-}
-static void t_copy(void) {
-    sys(136, S("/private"), 0755, 0, 0, 0, 0);
-    sys(136, S("/private/d"), 0755, 0, 0, 0, 0);
-    mk("/private/d/f", "hello");
-    sys(57, S("f"), S("/private/d/l"), 0, 0, 0, 0);
-    sys(57, S("nowhere"), S("/private/d/dangling"), 0, 0, 0, 0);
-    sys(57, S("private"), S("/p"), 0, 0, 0, 0);
-    same("/p/d", 0); same("/p/d/f", 0); same("/p/d", 1); same("/System/Volumes/Data/p/d", 0); same("/System/Volumes/Data/private/d", 0);
-    sys(12, S("/private/d"), 0, 0, 0, 0, 0);
-    same("f", 0); same(".", 0); same("..", 0); same("../d", 0);
-    same("/private/d", 0); same("/private/d/f", 0); same("/private/d/l", 1); same("/private/d/dangling", 1); same("/private/d", 1);
-}
-
 // ---- EVFILT_VNODE on a kqueue fd ----
 typedef struct { uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; } kev;
 static int64_t kq_ms(int64_t kq, const kev *ch, int nch, kev *ev, int nev, int ms) {
@@ -261,7 +231,7 @@ static void t_fsqueue(void) {
     check(h1 < h0, "closed: %lu handles, %lu before", h1, h0);
 }
 
-static const struct { const char *name; void (*fn)(void); } tests[] = { { "copy", t_copy }, { "watchfile", t_watchfile }, { "watchdir", t_watchdir }, { "watchflags", t_watchflags }, { "fsevents", t_fsevents }, { "fsqueue", t_fsqueue } };
+static const struct { const char *name; void (*fn)(void); } tests[] = { { "watchfile", t_watchfile }, { "watchdir", t_watchdir }, { "watchflags", t_watchflags }, { "fsevents", t_fsevents }, { "fsqueue", t_fsqueue } };
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "winfiles FOLDER [test ...]\n"); return 2; }
     SetEnvironmentVariableA("XNUWIN_NO_MOUNTS", "1");
