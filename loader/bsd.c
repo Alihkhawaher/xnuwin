@@ -4441,6 +4441,25 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             if (a3 == 3) *val = (int64_t)o[0];
             return 1;
         }
+        // PROC_INFO_CALL_TERMINATE (7, proc_terminate(pid, &sig)): launchd ends a job with it, e.g. an app's own XPC services
+        // once the app is gone; unanswered they stayed for ever, two or three for each app closed. As XNU: SIGKILL for a
+        // process that tracks its dirty state and is clean, SIGTERM for any other, and the signal is the result. 0x12 is the
+        // same by audit token, and 0x11 (proc_signal_with_audittoken) sends the signal in flavor.
+        if (a1 == 7 || a1 == 0x11 || a1 == 0x12) {
+            extern int sig_kill(int32_t, int);
+            if (a1 != 7 && (!a5 || a6 < 32)) { *err = D_EINVAL; return 1; }
+            int32_t pid = a1 == 7 ? (int32_t)a2 : ((const int32_t *)a5)[5]; int sig = (int)a3;
+            if (pid <= 1 || (pid == xnuwin_pid && a1 != 0x11)) { *err = pid <= 0 ? 3 : 1; return 1; }     // ESRCH, EPERM
+            if (a1 != 0x11) {
+                uint64_t q[3] = { 3, (uint64_t)(uint32_t)pid, 0 }, o[4] = { 0 };
+                int64_t r = server_call(blk(), OP_PROC_DIRTY, q, 3, NULL, 0, o, NULL, NULL);
+                if (r) { *err = (int)r; return 1; }
+                sig = (o[0] & 5) == 1 ? 9 : 15;
+            }
+            *err = sig_kill(pid, sig);
+            if (!*err && a1 != 0x11) *val = sig;
+            return 1;
+        }
         VLOG("proc_info(%lld, %lld, flavor %lld) not supported yet\n", (long long)a1, (long long)a2, (long long)a3);
         *err = D_ENOTSUP;
         return 1;
