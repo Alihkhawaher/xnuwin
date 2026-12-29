@@ -1092,6 +1092,17 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     WCHAR *w = wide_long(wp);
     HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    // a Unix socket's file: a reparse point of its own kind (IO_REPARSE_TAG_AF_UNIX), which Windows opens only as itself
+    int sock = 0;
+    if (GetFileAttributesW(w) & FILE_ATTRIBUTE_REPARSE_POINT) {      // (all ones, when there is none: no harm)
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(w, &fd);
+        if (f != INVALID_HANDLE_VALUE) { FindClose(f); sock = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.dwReserved0 == 0x80000023; }
+        if (sock && h == INVALID_HANDLE_VALUE)
+            h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        else if (h == INVALID_HANDLE_VALUE) SetLastError(ERROR_FILE_NOT_FOUND);
+    }
     free(w);
     if (h == INVALID_HANDLE_VALUE) return errno_from_win(GetLastError());
     BY_HANDLE_FILE_INFORMATION fi;
@@ -1102,6 +1113,7 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     char full[LD_PATH];
     DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
     fill_stat(st, &fi, fn && fn < sizeof full ? full : wp, FD_FILE);
+    if (sock) st->st_mode = (uint16_t)(0140000 | 0755);            // S_IFSOCK
     return 0;
 }
 
@@ -3841,7 +3853,12 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             if ((fe->kind != FD_FILE && fe->kind != FD_DIR) || !fe->path) present = 0;
             else snprintf(wp, sizeof wp, "%s", fe->path);
         } else {
-            win_path((const char *)a1, wp, LD_PATH);
+            // through the links on the way (/var, /tmp: the system volume's), and the file's own unless XATTR_NOFOLLOW
+            // (not followed, no attribute could be set in a temporary folder: every widget's picture was dropped)
+            char rp[LD_PATH], fl[LD_PATH];
+            const char *p = real_parent((const char *)a1, rp, sizeof rp);
+            if (!((n == 238 ? a3 : n == 240 ? a4 : a6) & 1) && is_link(p)) p = real_parent(follow_links(p, fl, sizeof fl), rp, sizeof rp);
+            win_path(p, wp, LD_PATH);
             present = path_present(wp);
         }
         int64_t v = 0; int r;
@@ -3908,7 +3925,8 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (!p) { *err = D_EBADF; return 1; }
         if ((n == 14 || n == 554) && (m & 0170000) != S_IFIFO) { *err = D_EPERM; return 1; }   // devices: only the kernel's own here
         if (!lstat_path(p, &st)) { *err = D_EEXIST; return 1; }
-        win_path(p, wp, sizeof wp);
+        char rp[LD_PATH];
+        win_path(real_parent(p, rp, sizeof rp), wp, sizeof wp);
         WCHAR *w = wide_long(wp);
         HANDLE h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) *err = errno_from_win(GetLastError());
@@ -4038,13 +4056,18 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         CloseHandle(h);
         return 1;
     }
+    case 462: case 517:                                    // clonefileat, fclonefileat: ENOTSUP, as any volume but APFS (then
+        *err = 45;                                         // the caller copies; ENOSYS is an error to it)
+        return 1;
     case 9: case 471: {                                    // link(from, to) / linkat(ffd, from, tfd, to, flag): hard link
         nolink_forget();                                   // (folders known missing may be there now)
         char ab1[LD_PATH], ab2[LD_PATH], w1[LD_PATH], w2[LD_PATH], fl1[LD_PATH];
         const char *from = n == 9 ? (const char *)a1 : at_path(a1, (const char *)a2, ab1, sizeof ab1);
         const char *to = n == 9 ? (const char *)a2 : at_path(a3, (const char *)a4, ab2, sizeof ab2);
         if (!from || !to) { *err = D_EBADF; return 1; }
-        win_path(follow_links(from, fl1, sizeof fl1), w1, sizeof w1); win_path(to, w2, sizeof w2);
+        char rp1[LD_PATH], rp2[LD_PATH];                   // through the links on the way (/tmp, /var)
+        from = follow_links(real_parent(from, rp1, sizeof rp1), fl1, sizeof fl1);
+        win_path(real_parent(from, rp1, sizeof rp1), w1, sizeof w1); win_path(real_parent(to, rp2, sizeof rp2), w2, sizeof w2);
         WCHAR *x = wide_long(w1), *y = wide_long(w2);
         if (!CreateHardLinkW(y, x, NULL)) *err = errno_from_win(GetLastError());
         free(x); free(y);
