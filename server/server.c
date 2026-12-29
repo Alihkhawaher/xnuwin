@@ -1611,6 +1611,7 @@ static int stats_cmp(const void *a, const void *b) {
     const statent *x = a, *y = b;
     return x->ticks < y->ticks ? 1 : x->ticks > y->ticks ? -1 : 0;
 }
+static int stats_ncmp(const void *a, const void *b) { return (int)((const statent *)b)->n - (int)((const statent *)a)->n; }
 static DWORD WINAPI stats_main(LPVOID p) {
     (void)p;
     static statent snap[4096];
@@ -1626,6 +1627,10 @@ static DWORD WINAPI stats_main(LPVOID p) {
         fprintf(stats_f, "stats: %llu requests in 5 s, %.0f ms serving them\n", (unsigned long long)total, tt * 1000.0 / f.QuadPart);
         for (int i = 0; i < 15 && snap[i].n; i++)
             fprintf(stats_f, "  %7u x  %8.1f ms  pid %lu %-24s op %u%s%.0d\n", snap[i].n, snap[i].ticks * 1000.0 / f.QuadPart,
+                snap[i].pid, snap[i].prog, snap[i].op, snap[i].msgid ? " msg " : "", snap[i].msgid);
+        qsort(snap, 4096, sizeof *snap, stats_ncmp);       // the same, by how often (the times above count waiting too)
+        for (int i = 0; i < 15 && snap[i].n; i++)
+            fprintf(stats_f, "  %7u times, %7.1f us each  pid %lu %-24s op %u%s%.0d\n", snap[i].n, snap[i].ticks * 1e6 / f.QuadPart / snap[i].n,
                 snap[i].pid, snap[i].prog, snap[i].op, snap[i].msgid ? " msg " : "", snap[i].msgid);
         l_lock();       // and the biggest port tables: a leak shows here
         int ntasks = 0; task *big[5] = { 0 }; uint32_t used[5] = { 0 };
@@ -2179,7 +2184,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
             entry *e = ent_get(t, (uint32_t)q->a[0]);
             uint64_t p[6] = { q->a[2], q->a[3], q->a[4], q->a[5], 0, 0 };
             if (plen >= 16) memcpy(p + 4, payload, 16);
-            r.ret = e && e->p && e->p->ko == KO_IOCONNECT ? io_connect_trap(t, e->p, (uint32_t)q->a[1], p) : kIOReturnBadArgument;
+            ios_page_want = (q->a[1] & 0x80000000u) != 0; ios_page_out = ios_seed_out = 0;
+            r.ret = e && e->p && e->p->ko == KO_IOCONNECT ? io_connect_trap(t, e->p, (uint32_t)q->a[1] & 0x7fffffff, p) : kIOReturnBadArgument;
+            r.o[0] = ios_page_out; r.o[1] = ios_seed_out;
             break;
         }
         case OP_SEM_SIGNAL: case OP_SEM_SIGNAL_ALL: case OP_SEM_WAIT: case OP_SEM_TIMEDWAIT: {
@@ -2199,6 +2206,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
             int32_t id = q->op == OP_MSG && (q->a[0] & MACH_SEND_MSG) && plen >= 24 ? *(const int32_t *)(payload + 20)
                        : q->op == OP_PORT_REQUEST_NOTIFY ? (int32_t)q->a[1] : 0;   // which notification
+            if (id == 2865 && plen >= 36) id = 28650000 + (int32_t)(*(const uint32_t *)(payload + 32) % 10000);   // io_connect_method: which one
             stats_note(pid, t ? t->path : NULL, q->op, id, (uint64_t)(t1.QuadPart - t0.QuadPart));
         }
         l_unlock();

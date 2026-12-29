@@ -729,6 +729,7 @@ typedef struct {                       // one io_connect_method call
     uint64_t sout[16]; uint32_t nsout, maxsout;
     uint8_t iout[4096]; uint32_t niout, maxiout;
     port *wake;                        // io_connect_async_method: where a later completion goes
+    int noeffect;                      // this method does nothing here, whatever its input: the caller may answer it itself from now on
 } iocall;
 
 // IOHIDSystem's shared memory (IOHIDShared.h, laid out by clang from Apple's headers for x86_64):
@@ -950,6 +951,7 @@ static kmsg *io_connect_server(port *kp, kmsg *m, int id) {
         io_put_u32(r, c.niout); io_put(r, c.iout, c.niout);
         io_put_u32(r, c.nsout); io_put(r, c.sout, c.nsout * 8);
         io_put_u64(r, 0);                                            // ool_output_size
+        if (c.noeffect && !kr) r->data[24 + 7] = XW_NDR_NOEFFECT;    // (the NDR record's last byte, reserved)
         return r;
     }
     if (id == 2866) {                                                // io_connect_async_method

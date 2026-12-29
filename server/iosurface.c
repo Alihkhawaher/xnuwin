@@ -382,6 +382,8 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
         return 0;
     }
     }
+    // 0x2D, IOSurfaceClientSetDetachModeCode: for a GPU's memory. WindowServer sends it for each layer of each update it draws, 750 for a picture of a playing video
+    if (c->sel == 0x2D && !c->maxsout && !c->maxiout) { c->noeffect = 1; return 0; }
     VLOG("iokit: IOSurfaceRootUserClient selector 0x%x (%u scalars, %u bytes in, %u scalars and %u bytes out wanted): zeros\n",
          c->sel, c->nsin, c->niin, c->maxsout, c->maxiout);
     c->nsout = c->maxsout < 16 ? c->maxsout : 16;
@@ -393,6 +395,7 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
 
 // Its traps: 0 and 1 use count up and down (id, category); 2 lock, 3 unlock (id, options, &seed: the memory is always
 // there, only the seed changes, when a lock for writing ends); 5 release(id); the rest succeed
+static int ios_page_want; static uint64_t ios_page_out, ios_seed_out;    // OP_IOCONNECT_TRAP: the caller would like the shared page of the surface it locks, to do that itself
 static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
     if (index <= 3 || index == 5) {
         iosurf *s = ios_find((uint32_t)a[0]);
@@ -405,8 +408,9 @@ static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
         } else if (s->shared) {
             volatile LONG *seed = (volatile LONG *)(s->shared + 0xc);
             uint32_t now = (uint32_t)(index == 3 && !(a[1] & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
-            SIZE_T got;
-            if (a[2] && cn->owner->proc) WriteProcessMemory(cn->owner->proc, (void *)(uintptr_t)a[2], &now, 4, &got);
+            ios_seed_out = 1ull << 32 | now;                        // the loader stores it at a[2]
+            HANDLE h = NULL;
+            if (ios_page_want && cn->owner->proc && DuplicateHandle(GetCurrentProcess(), s->page, cn->owner->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) ios_page_out = (uint64_t)(uintptr_t)h;
         }
         return 0;
     }

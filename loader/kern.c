@@ -1064,8 +1064,67 @@ out:
 // ---- mach_msg: OOL memory travels inline over the pipe ---------------------------------
 static int is_send_error(int64_t kr) { return kr >= 0x10000000 && kr < 0x10004000; }
 
+// IOSurfaceClientLock and Unlock (traps 2 and 3 of an IOSurfaceRoot connection: id, options, &seed) read or raise the seed in the
+// surface's shared page. WindowServer does both for each rectangle it draws, hundreds for a picture, and a question to the server
+// takes about 0.1 ms. So the first lock of a surface gets the page too, and the next ones are done here.
+static struct { uint32_t conn, id; uint8_t *page; } surf[256];
+static SRWLOCK surf_lock = SRWLOCK_INIT;
+static int surf_trap(uint32_t conn, uint32_t index, uint32_t id, uint64_t options, uint64_t out) {
+    int hit = 0, i = (int)((id ^ id >> 8) % 256);
+    AcquireSRWLockShared(&surf_lock);
+    if (surf[i].page && surf[i].id == id && surf[i].conn == conn) {
+        volatile LONG *seed = (volatile LONG *)(surf[i].page + 0xc);
+        uint32_t now = (uint32_t)(index == 3 && !(options & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
+        if (out) *(uint32_t *)out = now;
+        hit = 1;
+    }
+    ReleaseSRWLockShared(&surf_lock);
+    return hit;
+}
+static void surf_keep(uint32_t conn, uint32_t id, HANDLE h) {      // h 0: forget it
+    int i = (int)((id ^ id >> 8) % 256);
+    uint8_t *page = h ? MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0x1000) : NULL, *old = NULL;
+    if (h) CloseHandle(h);
+    AcquireSRWLockExclusive(&surf_lock);
+    if (page || (surf[i].id == id && surf[i].conn == conn)) { old = surf[i].page; surf[i].conn = conn; surf[i].id = id; surf[i].page = page; }
+    ReleaseSRWLockExclusive(&surf_lock);
+    if (old) UnmapViewOfFile(old);
+}
+
+// IOKit methods without an effect (XW_NDR_NOEFFECT): their answer, kept, so that asking again doesn't leave the process
+static struct { uint32_t port, sel, option, rcv, len, n; uint8_t reply[256]; } quiet[8];
+static SRWLOCK quiet_lock = SRWLOCK_INIT;
+static int quiet_answer(uint8_t *msg, uint32_t option, uint32_t rcv_size, uint32_t rcv_name) {
+    const mach_msg_header_t *h = (void *)msg;
+    uint32_t local = h->msgh_local_port; int hit = 0;
+    if (local != rcv_name) return 0;
+    AcquireSRWLockShared(&quiet_lock);
+    for (int i = 0; i < 8 && !hit; i++)
+        if (quiet[i].port && quiet[i].port == h->msgh_remote_port && quiet[i].sel == *(const uint32_t *)(msg + 32) && quiet[i].option == option && quiet[i].rcv == rcv_size) {
+            memcpy(msg, quiet[i].reply, quiet[i].len); ((mach_msg_header_t *)msg)->msgh_local_port = local; hit = 1;
+        }
+    ReleaseSRWLockShared(&quiet_lock);
+    return hit;
+}
+static void quiet_keep(uint32_t port, uint32_t sel, uint32_t option, uint32_t rcv, const uint8_t *reply, uint32_t len) {
+    static uint32_t next;
+    if (len > sizeof quiet[0].reply) return;
+    AcquireSRWLockExclusive(&quiet_lock);
+    int i = (int)(next++ % 8);
+    quiet[i].port = port; quiet[i].sel = sel; quiet[i].option = option; quiet[i].rcv = rcv; quiet[i].len = len; memcpy(quiet[i].reply, reply, len);
+    ReleaseSRWLockExclusive(&quiet_lock);
+}
+static void quiet_forget(uint32_t port) {             // the name's right goes: it may name something else next
+    for (int i = 0; i < 8; i++) if (quiet[i].port == port) { AcquireSRWLockExclusive(&quiet_lock); if (quiet[i].port == port) quiet[i].port = 0; ReleaseSRWLockExclusive(&quiet_lock); }
+}
+
 static int64_t client_mach_msg(swapblk *b, uint8_t *msg, uint32_t option, uint32_t send_size, uint32_t rcv_size,
                                uint32_t rcv_name, uint32_t timeout) {
+    uint32_t method = 0, conn = 0;                   // io_connect_method: its connection and selector
+    if ((option & 3) == 3 && send_size >= 36 && ((mach_msg_header_t *)msg)->msgh_id == 2865) {
+        if (quiet_answer(msg, option, rcv_size, rcv_name)) return 0;
+        conn = ((mach_msg_header_t *)msg)->msgh_remote_port; method = *(uint32_t *)(msg + 32);
+    }
     uint8_t *payload = NULL;
     uint32_t plen = 0;
     int complex_send = 0;
@@ -1147,6 +1206,9 @@ static int64_t client_mach_msg(swapblk *b, uint8_t *msg, uint32_t option, uint32
     // received: copy out, then map each OOL region and fill in its address
     if ((option & MACH_RCV_MSG) && kr == 0) {
         uint32_t msglen = (uint32_t)r.o[0];
+        if (conn && msglen >= 32 && ((mach_msg_header_t *)out)->msgh_id == 2965 && out[31] == XW_NDR_NOEFFECT) {
+            out[31] = 0; quiet_keep(conn, method, option, rcv_size, out, msglen);
+        }
         memcpy(msg, out, msglen);
         mach_msg_header_t *h = (void *)msg;
         if (msgdump_on()) msg_dump("received", msg, msglen);
@@ -1668,9 +1730,9 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         if (!kr) *(uint32_t *)a3 = (uint32_t)o;
         return kr;
     case 18:                           // _kernelrpc_mach_port_deallocate_trap(task, name)
-        return rpc_simple(b, OP_PORT_DEALLOCATE, a2, 0, 0, NULL);
+        quiet_forget((uint32_t)a2); return rpc_simple(b, OP_PORT_DEALLOCATE, a2, 0, 0, NULL);
     case 19:                           // _kernelrpc_mach_port_mod_refs_trap(task, name, right, delta)
-        return rpc_simple(b, OP_PORT_MOD_REFS, a2, a3, a4, NULL);
+        quiet_forget((uint32_t)a2); return rpc_simple(b, OP_PORT_MOD_REFS, a2, a3, a4, NULL);
     case 21:                           // _kernelrpc_mach_port_insert_right_trap(task, name, poly, polyPoly)
         return rpc_simple(b, OP_PORT_INSERT_RIGHT, a2, a3, a4, NULL);
     case 44: case 45:                  // task_name_for_pid / task_for_pid(target_task, pid, *task)
@@ -1763,7 +1825,15 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         uint64_t a[6] = { (uint64_t)a1, (uint64_t)a2, (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
         uint64_t more[2] = { sargs ? sargs[0] : 0, sargs ? sargs[1] : 0 };
         xw_resp r;
-        return rpc(b, OP_IOCONNECT_TRAP, a, 6, more, sizeof more, &r, NULL, NULL);
+        int lock = a[1] == 2 || a[1] == 3;
+        if (lock && surf_trap((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2], a[3], a[4])) return 0;
+        if (a[1] == 5) surf_keep((uint32_t)a[0], (uint32_t)a[2], NULL);                      // released: its number may come again
+        uint32_t id = (uint32_t)a[2], conn = (uint32_t)a[0];
+        if (lock) a[1] |= 0x80000000u;
+        int64_t kr = rpc(b, OP_IOCONNECT_TRAP, a, 6, more, sizeof more, &r, NULL, NULL);
+        if (lock && r.o[1] && a[4]) *(uint32_t *)a[4] = (uint32_t)r.o[1];
+        if (lock && r.o[0]) surf_keep(conn, id, (HANDLE)(uintptr_t)r.o[0]);
+        return kr;
     }
     case 26:                           // mach_reply_port
     case 50:                           // thread_get_special_reply_port: an ordinary reply port will do
