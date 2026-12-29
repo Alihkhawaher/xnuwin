@@ -3641,11 +3641,29 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     fd_moved(n, (int32_t)a1, a3, *val, *err);
     return r;
 }
+// Is the call's path a null pointer (or in the page at 0)? The kernel copies the path in first: EFAULT.
+static int no_path(uint32_t n, const int64_t *a) {
+    int at = 0, two = -1;                                  // where the path is, and a second one
+    switch (n) {
+    case 9: case 57: case 128: case 488: two = n == 488 ? 3 : 1; at = n == 488 ? 1 : 0; break;     // link, symlink, rename, renameatx_np
+    case 5: case 398: case 10: case 12: case 14: case 15: case 16: case 33: case 34: case 56: case 58: case 59: case 61:
+    case 132: case 136: case 137: case 138: case 157: case 191: case 200: case 220: case 221: case 226: case 234:
+    case 236: case 238: case 240: case 266: case 268: case 277: case 279: case 280: case 282: case 338: case 340:
+    case 341: case 342: case 345: case 348: case 364: break;
+    case 244: case 463: case 464: case 466: case 467: case 468: case 469: case 470: case 472: case 473: case 475:
+    case 476: case 524: at = 1; break;                     // posix_spawn, and the ...at calls
+    case 465: case 471: at = 1; two = 3; break;            // renameat, linkat
+    case 474: two = 2; break;                              // symlinkat
+    default: return 0;
+    }
+    return (uint64_t)a[at] < 0x1000 || (two >= 0 && (uint64_t)a[two] < 0x1000);
+}
 static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
     *val = 0; *err = 0;
     fdent *e;
     char vbuf[LD_PATH];                                    // mounted file systems first: they may rewrite a path argument
     int64_t av[6] = { a1, a2, a3, a4, a5, a6 };
+    if (no_path(n, av)) { *err = D_EFAULT; return 1; }
     if (shreg_syscall(n, av, val, err) || vfs_syscall(n, av, vbuf, sizeof vbuf, val, err)) return 1;
     if (sock_syscall(n, a1, a2, a3, a4, a5, a6, val, err) || necp_syscall(n, a1, a2, a3, a4, a5, a6, val, err)) return 1;
     a1 = av[0]; a2 = av[1]; a3 = av[2]; a4 = av[3]; a5 = av[4]; a6 = av[5];
