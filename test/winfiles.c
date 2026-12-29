@@ -69,7 +69,76 @@ static void t_copy(void) {
     same("/private/d", 0); same("/private/d/f", 0); same("/private/d/l", 1); same("/private/d/dangling", 1); same("/private/d", 1);
 }
 
-static const struct { const char *name; void (*fn)(void); } tests[] = { { "copy", t_copy } };
+// ---- a file replaced the way cfprefsd and Foundation do it ----
+static void t_prefs(void) {
+    static uint8_t s1[144], s2[144]; char b[64] = { 0 };
+    sys(136, S("/Users"), 0755, 0, 0, 0, 0); sys(136, S("/Users/t"), 0755, 0, 0, 0, 0); sys(136, S("/Users/t/Prefs"), 0700, 0, 0, 0, 0);
+    int64_t d = sys(5, S("/Users/t/Prefs"), 0x100000 | 0x1000000, 0, 0, 0, 0);          // O_DIRECTORY | O_CLOEXEC
+    check(d >= 0, "the folder: fd %lld, errno %d", (long long)d, last_err);
+    int64_t x = sys(5, S("/Users/t/Prefs"), 0x40000000 | 0x100000, 0, 0, 0, 0);         // O_SEARCH
+    check(x >= 0, "the folder with O_SEARCH: fd %lld, errno %d", (long long)x, last_err); if (x >= 0) sys(6, x, 0, 0, 0, 0, 0);
+    int64_t f = sys(463, d, S("a.plist.Xy12"), 2 | 0x200 | 0x800 | 0x1000000, 0600, 0, 0);   // O_CREAT | O_EXCL | O_RDWR
+    check(f >= 0, "a new file in it: fd %lld, errno %d", (long long)f, last_err);
+    check(sys(4, f, S("text"), 4, 0, 0, 0) == 4, "written");
+    check(sys(124, f, 0600, 0, 0, 0, 0) == 0, "fchmod: errno %d", last_err);
+    check(sys(123, f, 501, 20, 0, 0, 0) == 0, "fchown: errno %d", last_err);
+    check(sys(95, f, 0, 0, 0, 0, 0) == 0, "fsync: errno %d", last_err);
+    check(sys(465, d, S("a.plist.Xy12"), d, S("a.plist"), 0, 0) == 0, "renameat: errno %d", last_err);
+    check(sys(339, f, S(s1), 0, 0, 0, 0) == 0 && sys(470, d, S("a.plist"), S(s2), 0, 0, 0) == 0, "stat by fd and by name");
+    check(!memcmp(s1, s2, 32) && !memcmp(s1 + 48, s2 + 48, 56), "they are the same (dates, size, owner)");
+    check(*(uint32_t *)(s1 + 16) == 501 && *(uint16_t *)(s1 + 4) == 0100600, "owner %u, mode %o", *(uint32_t *)(s1 + 16), *(uint16_t *)(s1 + 4));
+    char gp[1024] = { 0 }; sys(92, f, 50, S(gp), 0, 0, 0); check(!strcmp(gp, "/Users/t/Prefs/a.plist"), "F_GETPATH: %s", gp);
+    sys(124, f, 0640, 0, 0, 0, 0); sys(470, d, S("a.plist"), S(s2), 0, 0, 0); check(*(uint16_t *)(s2 + 4) == 0100640, "fchmod after the rename: %o", *(uint16_t *)(s2 + 4));
+    sys(6, f, 0, 0, 0, 0, 0);
+    sys(470, d, S("a.plist"), S(s2), 0, 0, 0); check(!memcmp(s1 + 48, s2 + 48, 16), "and after the close");
+    f = sys(463, d, S("a.plist"), 0x100 | 0x1000000, 0, 0, 0);                          // O_NOFOLLOW
+    check(f >= 0 && sys(3, f, S(b), 60, 0, 0, 0) == 4 && !strcmp(b, "text"), "read back: \"%s\"", b); sys(6, f, 0, 0, 0, 0, 0);
+    check(sys(33, S("/Users/t/Prefs/a.plist"), 6, 0, 0, 0, 0) == 0, "access: errno %d", last_err);
+    f = sys(463, d, S("none.plist"), 0, 0, 0, 0); check(f == -1 && last_err == 2, "one that isn't there: errno %d", last_err);
+}
+
+// ---- ACLs ----
+static uint32_t *filesec(int n) {
+    static uint32_t f[11 + 6 * 130];
+    memset(f, 0, sizeof f);
+    f[0] = 0x012cc16d; f[9] = (uint32_t)n;
+    for (int i = 0; n > 0 && i < n && i < 130; i++) for (int k = 0; k < 6; k++) f[11 + 6 * i + k] = (uint32_t)(0x1000 * (i + 1) + k);
+    return f;
+}
+static int64_t acl_size(const char *p, int64_t fd, uint32_t *out, uint64_t room) {
+    static uint8_t st[144]; uint64_t z = room;
+    int64_t r = fd >= 0 ? sys(343, fd, S(st), S(out), S(&z), 0, 0) : sys(341, S(p), S(st), S(out), S(&z), 0, 0);
+    return r ? -1 : (int64_t)z;
+}
+static void t_acl(void) {
+    uint32_t got[1000]; uint8_t s1[144], s2[144];
+    sys(136, S("/private"), 0755, 0, 0, 0, 0); mk("/private/f", "text"); mk("/private/g", "text"); sys(136, S("/private/d"), 0755, 0, 0, 0, 0);
+    check(acl_size("/private/f", -1, got, sizeof got) == 0, "none at first");
+    sys(338, S("/private/f"), S(s1), 0, 0, 0, 0); Sleep(20);
+    uint32_t *f = filesec(2);
+    check(sys(282, S("/private/f"), -101, -101, -1, S(f), 0) == 0, "chmod +a: errno %d", last_err);
+    sys(338, S("/private/f"), S(s2), 0, 0, 0, 0); check(!memcmp(s1 + 4, s2 + 4, 2) && !memcmp(s1 + 48, s2 + 48, 16), "permissions and date stay");
+    check(acl_size("/private/f", -1, NULL, 0) == 92, "its size");
+    memset(got, 0xee, sizeof got); check(acl_size("/private/f", -1, got, 91) == 92 && got[0] == 0xeeeeeeee, "too small a buffer: only the size");
+    check(acl_size("/private/f", -1, got, sizeof got) == 92 && !memcmp(got, f, 92), "read back the same");
+    int64_t a = sys(5, S("/private/f"), 0, 0, 0, 0, 0), b = sys(5, S("/private/g"), 1, 0, 0, 0, 0);
+    check(acl_size(NULL, a, got, sizeof got) == 92, "by fd");
+    check(sys(283, b, -101, -101, 0600, S(got), 0) == 0 && acl_size(NULL, b, got, sizeof got) == 92, "copied to another, by fd");
+    sys(339, b, S(s2), 0, 0, 0, 0); check(*(uint16_t *)(s2 + 4) == 0100600, "with its mode: %o", *(uint16_t *)(s2 + 4));
+    char l[256]; int64_t n = sys(240, S("/private/f"), S(l), sizeof l, 0, 0, 0); check(n == 0, "not among the xattrs (%lld bytes)", (long long)n);
+    sys(128, S("/private/f"), S("/private/h"), 0, 0, 0, 0); check(acl_size("/private/h", -1, got, sizeof got) == 92, "kept through a rename");
+    check(sys(282, S("/private/h"), -101, -101, -1, S(filesec(-1)), 0) == 0 && acl_size("/private/h", -1, got, sizeof got) == 92, "a filesec without an ACL leaves it");
+    check(sys(282, S("/private/h"), -101, -101, -1, 1, 0) == 0 && acl_size("/private/h", -1, got, sizeof got) == 0, "removed: errno %d", last_err);
+    check(sys(282, S("/private/h"), -101, -101, -1, 1, 0) == 0, "removed again");
+    check(sys(282, S("/private/d"), -101, -101, -1, S(filesec(128)), 0) == 0 && acl_size("/private/d", -1, got, sizeof got) == 44 + 24 * 128, "a folder, 128 entries");
+    check(sys(282, S("/private/d"), -101, -101, -1, S(filesec(129)), 0) == -1 && last_err == 22, "129: errno %d", last_err);
+    check(sys(282, S("/private/none"), -101, -101, -1, S(filesec(1)), 0) == -1 && last_err == 2, "no such file: errno %d", last_err);
+    check(sys(292, S("/private/m"), -101, -101, 0700, S(filesec(1)), 0) == 0 && acl_size("/private/m", -1, got, sizeof got) == 68, "mkdir with one");
+    int64_t o = sys(277, S("/private/n"), 0x201, -101, -101, 0600, S(filesec(1))); check(o >= 0 && acl_size("/private/n", -1, got, sizeof got) == 68, "open with one");
+    sys(6, a, 0, 0, 0, 0, 0); sys(6, b, 0, 0, 0, 0, 0); sys(6, o, 0, 0, 0, 0, 0);
+}
+
+static const struct { const char *name; void (*fn)(void); } tests[] = { { "copy", t_copy }, { "prefs", t_prefs }, { "acl", t_acl } };
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "winfiles FOLDER [test ...]\n"); return 2; }
     SetEnvironmentVariableA("XNUWIN_NO_MOUNTS", "1");
