@@ -1650,10 +1650,12 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         if (!kr && a3) *(uint32_t *)a3 = (uint32_t)o;
         return kr;
     case 77:                           // _kernelrpc_mach_port_request_notification_trap(task, name, msgid, sync, notify, poly, *previous)
-        // port-destroyed, no-senders and dead-name requests are kept and delivered by xnuwin-server; send-possible
-        // is accepted and never sent yet
-        if (a3 == 0x45 || a3 == 0x46 || a3 == 0x48) {
-            uint64_t a[5] = { (uint64_t)a2, (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
+        // port-destroyed, no-senders and dead-name requests are kept and delivered by xnuwin-server. A send-possible one
+        // (0x42) hears dead-name when the port dies, as XNU's does; that a full queue has room again is never sent yet.
+        // libdispatch's send-dead sources ask so: launchd waited for ever for a dead job's per-pid ports (every app's
+        // com.apple.axserver), "service not yet quiesced", and never started it again
+        if (a3 == 0x45 || a3 == 0x46 || a3 == 0x48 || a3 == 0x42) {
+            uint64_t a[5] = { (uint64_t)a2, a3 == 0x42 ? 0x48 : (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
             xw_resp r;
             kr = rpc(b, OP_PORT_REQUEST_NOTIFY, a, 5, NULL, 0, &r, NULL, NULL);
             if (sargs[0]) *(uint32_t *)sargs[0] = kr ? 0 : (uint32_t)r.o[0];
@@ -1847,8 +1849,29 @@ static int64_t tr_now_us(void) {
     LARGE_INTEGER c; QueryPerformanceCounter(&c);
     return (int64_t)((double)c.QuadPart * trace_us_per_tick);
 }
-static void tr_callers(char *o, size_t n, const uint64_t *gf) {
+// The name of an address in the dyld shared cache, remembered: finding one walks an image's whole symbol table (about
+// 10 ms), which made a traced program too slow for the ones that wait for it
+static int tr_symbol(uint64_t pc, char *out, size_t n) {
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
+    typedef struct { uint64_t pc; char name[120]; } ent;
+    enum { SLOTS = 1 << 15 };
+    static ent *tab;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    ent *e = NULL;
+    uint32_t h = (uint32_t)((pc * 0x9E3779B97F4A7C15ull) >> 49);
+    AcquireSRWLockShared(&lk);
+    int hit = tab && tab[h].pc == pc;
+    if (hit) snprintf(out, n, "%s", tab[h].name);
+    ReleaseSRWLockShared(&lk);
+    if (hit) return 1;
+    if (!shreg_symbolize(pc, out, n)) return 0;
+    AcquireSRWLockExclusive(&lk);
+    if (!tab) tab = calloc(SLOTS, sizeof *tab);
+    if (tab) { e = &tab[h]; e->pc = pc; snprintf(e->name, sizeof e->name, "%s", out); }
+    ReleaseSRWLockExclusive(&lk);
+    return 1;
+}
+static void tr_callers(char *o, size_t n, const uint64_t *gf) {
     uint64_t pc = gf[1], fp = gf[0];
     size_t l = 0;
     o[0] = 0;
@@ -1858,7 +1881,7 @@ static void tr_callers(char *o, size_t n, const uint64_t *gf) {
         const char *f = bsd_mapping_at(pc, &off);
         int k;
         if (f) k = snprintf(o + l, n - l, "%s%s+0x%llx", depth ? " < " : "", strrchr(f, '/') ? strrchr(f, '/') + 1 : f, (unsigned long long)off);
-        else if (shreg_symbolize(pc, sym, sizeof sym)) k = snprintf(o + l, n - l, "%s%s", depth ? " < " : "", sym);
+        else if (tr_symbol(pc, sym, sizeof sym)) k = snprintf(o + l, n - l, "%s%s", depth ? " < " : "", sym);
         else k = snprintf(o + l, n - l, "%s0x%llx", depth ? " < " : "", (unsigned long long)pc);
         if (k < 0) break;
         l += (size_t)k < n - l ? (size_t)k : n - l - 1;

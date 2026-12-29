@@ -175,6 +175,31 @@ int bsd_fd_new(int kind, HANDLE h, int flags) {
     if (fd >= 0) { fds[fd].kind = kind; fds[fd].h = h; fds[fd].flags = flags; }
     return fd;
 }
+static void fd_set_path(fdent *e);
+// An fd another process handed over (a fileport, SCM_RIGHTS), with what bsd_fd_give gave: its position and macOS path.
+// Without the path an openat, fchdir or F_GETPATH on it went to the wrong place (log(1): "archive is corrupt")
+uint32_t bsd_fd_give(const fdent *e, uint8_t *buf, uint32_t n) {
+    uint64_t pos = e->kind == FD_VFS ? vfs_pos(e->vn) : e->dir_pos;
+    if (e->kind != FD_FILE && e->kind != FD_DIR && e->kind != FD_VFS) return 0;
+    if (!e->mac_path || strlen(e->mac_path) + 9 > n) return 0;
+    memcpy(buf, &pos, 8);
+    strcpy((char *)buf + 8, e->mac_path);
+    return (uint32_t)strlen(e->mac_path) + 9;
+}
+int bsd_fd_take(int kind, HANDLE h, int flags, const uint8_t *got, uint32_t n) {
+    if (kind == FD_VFS && n < 10) return -1;
+    int fd = bsd_fd_new(kind == FD_VFS ? FD_NULL : kind, h, flags);
+    if (fd < 0 || n < 10 || got[n - 1]) return fd;
+    fdent *e = &fds[fd];
+    uint64_t pos;
+    memcpy(&pos, got, 8);
+    e->mac_path = _strdup((const char *)got + 8);
+    if (kind != FD_VFS) { e->dir_pos = kind == FD_DIR ? pos : 0; fd_set_path(e); return fd; }
+    if (!(e->vn = vfs_adopt(h, e->mac_path))) { e->h = NULL; bsd_fd_free(fd); return -1; }
+    e->h = vfs_handle(e->vn); vfs_seek(e->vn, pos); e->dir_pos = pos;
+    e->kind = FD_VFS;
+    return fd;
+}
 void bsd_fd_free(int fd) { fdent *e = fd_get(fd); if (e) fd_close(e); }
 const char *bsd_fd_mac_path(int64_t fd) { fdent *e = fd_get(fd); return e ? e->mac_path : NULL; }
 int bsd_fd_install(vnode *vn, HANDLE h, const char *mac_path, int flags) {
@@ -3172,6 +3197,57 @@ static int64_t do_kevent(fdent *e, const uint8_t *ch, int nch, uint8_t *ev, int 
     }
 }
 
+// The LC_UUID of the program at a macOS path, 0s if it can't be read: logd names a process by it (without it the log has
+// neither names nor the texts that are in the program itself). Remembered by path.
+int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
+static void exe_uuid(const char *path, uint32_t len, uint8_t out[16]) {
+    static struct { uint64_t key; uint8_t uuid[16]; } seen[64];
+    static SRWLOCK lk = SRWLOCK_INIT;
+    char p[1024];
+    if (!len || path[0] != '/' || len >= sizeof p) return;
+    memcpy(p, path, len); p[len] = 0;
+    uint64_t key = 14695981039346656037ull;
+    for (const char *c = p; *c; c++) key = (key ^ (uint8_t)*c) * 1099511628211ull;
+    AcquireSRWLockShared(&lk);
+    int hit = seen[key & 63].key == key;
+    if (hit) memcpy(out, seen[key & 63].uuid, 16);
+    ReleaseSRWLockShared(&lk);
+    if (hit) return;
+    int64_t fd = -1, got = 0; int e = 0;
+    bsd_syscall(5, (int64_t)(uintptr_t)p, 0x1000000, 0, 0, 0, 0, &fd, &e);      // open, O_CLOEXEC
+    if (e || fd < 0) return;
+    enum { N = 32768 };
+    uint8_t *b = malloc(N);
+    uint64_t at = 0;
+    bsd_syscall(153, fd, (int64_t)(uintptr_t)b, N, 0, 0, 0, &got, &e);          // pread
+    if (!e && got >= 4096 && _byteswap_ulong(*(uint32_t *)b) == 0xcafebabe) {   // a fat file: its x86_64 part
+        uint32_t nf = _byteswap_ulong(((uint32_t *)b)[1]);
+        for (uint32_t i = 0; i < nf && i < 16; i++) {
+            uint32_t *a = (uint32_t *)(b + 8 + 20 * i);
+            if (_byteswap_ulong(a[0]) == 0x01000007) { at = _byteswap_ulong(a[2]); break; }
+        }
+        got = 0;
+        if (at) bsd_syscall(153, fd, (int64_t)(uintptr_t)b, N, (int64_t)at, 0, 0, &got, &e);
+    }
+    if (!e && got >= 4096 && *(uint32_t *)b == 0xfeedfacf) {
+        uint32_t ncmds = ((uint32_t *)b)[4], o = 32;
+        for (uint32_t i = 0; i < ncmds && o + 24 <= (uint32_t)got; i++) {
+            uint32_t *c = (uint32_t *)(b + o);
+            if (c[0] == 0x1b) {                            // LC_UUID
+                memcpy(out, c + 2, 16);
+                AcquireSRWLockExclusive(&lk);
+                seen[key & 63].key = key; memcpy(seen[key & 63].uuid, out, 16);
+                ReleaseSRWLockExclusive(&lk);
+                break;
+            }
+            if (c[1] < 8) break;
+            o += c[1];
+        }
+    }
+    free(b);
+    int64_t v = 0;
+    bsd_syscall(6, fd, 0, 0, 0, 0, 0, &v, &e);             // close
+}
 // ---- dispatch ---------------------------------------------------------------------------------
 // Returns 1 if handled; *val/*err as for a Darwin syscall.
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
@@ -3400,6 +3476,13 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     }
     case 199: {                                            // lseek(fd, off, whence)
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
+        if (e->kind == FD_DIR) {                           // rewinddir, seekdir (log(1) reads its folders twice)
+            int64_t to = a3 == 0 ? a2 : a3 == 1 ? (int64_t)e->dir_pos + a2 : -1;
+            if (to < 0) { *err = D_EINVAL; return 1; }
+            e->dir_pos = (uint64_t)to;
+            *val = to;
+            return 1;
+        }
         if (e->kind != FD_FILE) { *err = D_ESPIPE; return 1; }
         LARGE_INTEGER d, out; d.QuadPart = a2;
         if (!SetFilePointerEx(e->h, d, &out, a3 == 0 ? FILE_BEGIN : a3 == 1 ? FILE_CURRENT : FILE_END)) { *err = D_EINVAL; return 1; }
@@ -4002,6 +4085,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             if (!u || (uint64_t)a6 < need) { free(path); *err = a3 == 11 ? 63 : 22; return 1; }   // ENAMETOOLONG / EINVAL
             memset(u, 0, need);
             if (a3 == 18) {                // struct proc_bsdinfowithuniqid: proc_bsdinfo, then proc_uniqidentifierinfo
+                exe_uuid((const char *)path, pathlen, u + 136);
                 *(uint64_t *)(u + 136 + 16) = pid; *(uint64_t *)(u + 136 + 24) = ppid; *(int64_t *)(u + 136 + 32) = 1;
             }
             if (a3 == 20) { free(path); *val = need; return 1; }   // struct proc_pidcoalitioninfo: no coalition ids
@@ -4018,7 +4102,8 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
                 w[0] = pid; w[1] = ppid; w[2] = pgid; w[3] = 2;                // ..., pbsi_status SRUN
                 memcpy(u + 16, comm, strlen(comm) < 16 ? strlen(comm) : 16);   // pbsi_comm[16]
                 w[9] = uid; w[10] = gid; w[11] = uid; w[12] = gid; w[13] = uid; w[14] = gid;
-            } else if (a3 == 17) {         // struct proc_uniqidentifierinfo: p_uuid[16] (unknown), ids
+            } else if (a3 == 17) {         // struct proc_uniqidentifierinfo: p_uuid[16], ids
+                exe_uuid((const char *)path, pathlen, u);
                 // p_idversion: 1, as every audit token says (xnuwin-server); launchd checks they agree
                 *(uint64_t *)(u + 16) = pid; *(uint64_t *)(u + 24) = ppid; *(int64_t *)(u + 32) = 1;
             } else memcpy(u, path, pathlen); // PROC_PIDPATHINFO: the path, NUL-terminated
