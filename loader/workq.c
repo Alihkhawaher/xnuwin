@@ -83,6 +83,7 @@
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_USER     (-10)
 #define EVFILT_PROC     (-5)
+#define EVFILT_SIGNAL   (-6)
 #define NOTE_EXIT       0x80000000u
 #define NOTE_EXEC       0x20000000u
 #define NOTE_EXITSTATUS 0x04000000u
@@ -149,7 +150,7 @@ typedef struct knote {
     kev_qos kev;                         // as registered
     int disabled, active;                // active: fired, not delivered yet (a thread request: until deleted)
     uint32_t ufflags;                    // EVFILT_USER's fflags
-    int64_t count;                       // EVFILT_TIMER: expirations not yet delivered
+    int64_t count;                       // EVFILT_TIMER, EVFILT_SIGNAL: expirations, signals not yet delivered
     uint64_t deadline, period;           // EVFILT_TIMER, mach time (ns); deadline 0: not armed
     int watching, waiters, deleted;      // a port watcher / sync waiters hold it; off the queue (the last holder frees it)
     HANDLE pw_thread; int pw_busy;       // EVFILT_PROC: its watcher thread, and whether it waits on xnuwin-server now
@@ -388,7 +389,7 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         switch (k->kev.filter) {
         case EVFILT_USER: e->fflags = k->ufflags; break;
         case EVFILT_VNODE: e->fflags = k->vnotes; break;
-        case EVFILT_TIMER: e->data = k->count; k->count = 0; k->active = 0; kn_upd(k); break;
+        case EVFILT_TIMER: case EVFILT_SIGNAL: e->data = k->count; k->count = 0; k->active = 0; kn_upd(k); break;
         case EVFILT_READ: case EVFILT_WRITE:   // looked at again by the poller (level-triggered unless EV_CLEAR)
             e->data = k->fdata; if (k->feof) e->flags |= EV_EOF;
             k->active = 0; kn_upd(k);
@@ -603,6 +604,15 @@ void workq_vnodes(void) {                // from vnwatch.c's thread, when someth
     ReleaseSRWLockExclusive(&lock);
 }
 
+void workq_signal(int sig) {             // from signal.c, on any thread: a signal was sent to the process
+    AcquireSRWLockExclusive(&lock);
+    int any = 0;
+    for (knote *k = knotes; k; k = k->next)
+        if (k->kev.filter == EVFILT_SIGNAL && (int)k->kev.ident == sig) { k->count++; k->active = 1; kn_upd(k); any = 1; }
+    if (any) kick();
+    ReleaseSRWLockExclusive(&lock);
+}
+
 // ---- timers ---------------------------------------------------------------------------
 static uint64_t wall_ns(void) {
     FILETIME ft;
@@ -681,14 +691,13 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
                 (unsigned long long)c->ident, c->flags, c->fflags, (unsigned long long)c->udata, (unsigned long long)(wl ? wl->id : 0),
                 k ? "existing" : "new", (unsigned long long)(k ? k->kev.udata : 0));
     }
-    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12),
-    // signals (EVFILT_SIGNAL -6)
+    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12)
     // XNUWIN_NO_EVFILT_PROC=1 (debugging): process events never fire either
     static int proc_off = -1;
     if (proc_off < 0) proc_off = getenv("XNUWIN_NO_EVFILT_PROC") != NULL;
-    int inert = c->filter == -14 || c->filter == -12 || c->filter == -6 || (proc_off && c->filter == EVFILT_PROC);
+    int inert = c->filter == -14 || c->filter == -12 || (proc_off && c->filter == EVFILT_PROC);
     if (c->filter != EVFILT_USER && c->filter != EVFILT_TIMER && c->filter != EVFILT_MACHPORT && c->filter != EVFILT_READ && c->filter != EVFILT_WRITE && c->filter != EVFILT_SOCK &&
-        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && c->filter != EVFILT_VNODE && !inert) {
+        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && c->filter != EVFILT_SIGNAL && c->filter != EVFILT_VNODE && !inert) {
         static unsigned char seen[32];
         int f = -c->filter & 31;
         if (!seen[f]++) VLOG("kevent: filter %d not supported yet\n", c->filter);

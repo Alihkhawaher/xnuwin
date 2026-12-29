@@ -222,9 +222,19 @@ static int blocked_everywhere(int sig) {
     return all;
 }
 
+// EVFILT_SIGNAL: a kqueue hears of every signal sent to the process, ignored ones too (that is how Apple's programs take
+// SIGTERM: ignored, and a dispatch source for it. The Dock could not be ended.)
+volatile LONG sig_sent[NSIG];                          // how many of each, for the plain kqueues (bsd.c)
+static void sig_events(int sig) {
+    extern void workq_signal(int sig);
+    InterlockedIncrement(&sig_sent[sig]);
+    workq_signal(sig);
+}
+
 void sig_raise(int sig) {
     if (sig <= 0 || sig >= NSIG) return;
     if (sig == D_SIGKILL) die(sig);
+    sig_events(sig);
     if (sig == D_SIGCONT) job_cont();                  // whatever its handler
     else if (sig_stopped && job_hold(sig)) return;
     uint64_t h = acts[sig].handler;
@@ -242,6 +252,7 @@ void sig_raise(int sig) {
 // calls so: given to whichever thread came first, the timer thread took it itself). 0, or a Darwin errno
 static int raise_thread(uint32_t port, int sig) {
     int r = 3;                                         // ESRCH
+    if (sig > 0 && sig < NSIG) sig_events(sig);
     AcquireSRWLockShared(&reg_lock);
     for (int i = 0; i < nthreads && r; i++) {
         swapblk *b = threads[i];

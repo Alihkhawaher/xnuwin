@@ -3271,8 +3271,8 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
 // A kqueue fd's knotes, checked as select's fds are: on each kevent wait, every 10 ms (a signal ends the wait).
 // Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, EVFILT_TIMER, and
 // EVFILT_VNODE on files and folders (vnwatch.c; libuv's fs.watch), and EVFILT_USER, which ends a wait at once: with it a
-// thread wakes another (all of Rust's tokio, by mio; without it it slept until its next timer). EVFILT_PROC and EVFILT_SIGNAL are
-// kept and never fire, as before, and so do vnode watches of anything else (securityd's audit pipe monitor). EV_CLEAR fires on a
+// thread wakes another (all of Rust's tokio, by mio; without it it slept until its next timer). EVFILT_SIGNAL counts
+// the signals sent to the process, ignored ones too. EVFILT_PROC is kept and never fires, as before, and so do vnode watches of anything else (securityd's audit pipe monitor). EV_CLEAR fires on a
 // change (not ready -> ready, or a new amount of data); EV_ONESHOT and EV_DISPATCH as XNU. libdispatch's own
 // kevents (kevent_qos on the workq) are workq.c's.
 #define EVFILT_READ_  (-1)
@@ -3291,6 +3291,7 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
 #define EV_EOF 0x8000
 typedef struct {
     uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; uint64_t ext[2];
+    LONG sigs;                               // EVFILT_SIGNAL: how many had been sent when it was last told
     int off, armed; int64_t last;            // disabled; EV_CLEAR: fired since it was last not ready, and with what
     int hit; uint32_t uff;                   // EVFILT_USER: triggered, and its flags
     LONG moves;                              // ...and how often the fd had been read by then (fd_moves)
@@ -3299,6 +3300,8 @@ typedef struct {
 } knote_t;
 struct kqueue_s { SRWLOCK l; LONG refs; int n, cap; knote_t *k; uintptr_t waker; };   // waker: once it has an EVFILT_USER knote
 #define EVFILT_USER_ (-10)
+#define EVFILT_SIGNAL_ (-6)
+extern volatile LONG sig_sent[];             // signal.c
 // NOTE_TRIGGER and the flags' and, or, copy (as filt_usertouch in XNU)
 static void kn_touch(kqueue_t *q, knote_t *k, uint32_t f) {
     uint32_t ff = f & 0xFFFFFFu;
@@ -3419,6 +3422,7 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
         return 0;
     }
     knote_t *k = &q->k[i];
+    in.sigs = had ? k->sigs : in.filter == EVFILT_SIGNAL_ && in.ident < 32 ? sig_sent[in.ident] : 0;
     if (had) { in.vw = k->vw; in.notes = k->notes & in.fflags; }   // changed: its watch goes on
     *k = in;
     k->armed = 1; k->last = -1;
@@ -3454,6 +3458,10 @@ static int kq_scan(kqueue_t *q, uint8_t *ev, int nev, int stride) {
             if (k->off || !k->hit) continue;
             fflags = k->uff; data = k->data;
             if (k->flags & EV_CLEAR) { k->hit = 0; k->uff = 0; }
+        } else if (k->filter == EVFILT_SIGNAL_) {
+            LONG now = k->ident < 32 ? sig_sent[k->ident] : k->sigs;
+            if (k->off || now == k->sigs) continue;
+            data = now - k->sigs; k->sigs = now;           // (EV_CLEAR always, as XNU)
         } else {
             if (k->off) continue;
             if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
