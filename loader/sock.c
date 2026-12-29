@@ -160,7 +160,7 @@ int nap_take(nap *s, int nev, const HANDLE *evs, DWORD ms) {
 uintptr_t waker_new(void) {
     wsa_init();
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; int al = sizeof a; u_long nb = 1;
-    SOCKET w = WSASocketW(AF_INET, SOCK_DGRAM, 0, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    SOCKET w = WSASocketW(AF_INET, SOCK_DGRAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);   // (not overlapped, a send waits for the poll)
     if (w != INVALID_SOCKET && (bind(w, (struct sockaddr *)&a, al) || getsockname(w, (struct sockaddr *)&a, &al) ||
                                 connect(w, (struct sockaddr *)&a, al) || ioctlsocket(w, FIONBIO, &nb))) { closesocket(w); w = INVALID_SOCKET; }
     return (uintptr_t)w;
