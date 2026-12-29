@@ -4597,7 +4597,15 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 331: return 1;                                    // __disable_threadsignal: an exiting thread takes no more signals (accepted)
     case 446: return 1;                                    // proc_rlimit_control(pid, flavor, arg): no such limits here (accepted)
     case 552: return 1;                                    // record_system_event: accepted (not recorded)
-    case 322: return 1;                                    // iopolicysys(cmd, policy): I/O policies (accepted; set or get gives 0)
+    case 322: {                                            // iopolicysys(cmd, {scope, type, policy}): kept and told, not acted on
+        // Foundation's file coordination sets "do not fetch files from the cloud" for its thread and asserts that it reads it back
+        static int of_process[16]; static _Thread_local int of_thread[16];
+        int *p = (int *)a2;
+        if (!p || (a1 != 1 && a1 != 2) || p[0] < 0 || p[0] > 2 || p[1] < 0 || p[1] > 15) { *err = D_EINVAL; return 1; }
+        int *v = p[0] == 1 ? &of_thread[p[1]] : &of_process[p[1]];   // scope: 0 the process, 1 the thread, 2 (the process in the background)
+        if (a1 == 1) p[2] = *v; else if (p[0] != 2) *v = p[2];
+        return 1;
+    }
     case 36: return 1;                                     // sync: NTFS writes back by itself
     // Coalitions (resource and jetsam groups launchd puts each service in): nothing is accounted here.
     // Creating one gives a new id; terminating and reaping succeed; asking about one gives zeros.

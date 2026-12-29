@@ -116,7 +116,10 @@ int sig_thread_suspend(uint32_t port, int resume) {   // resume 2: only whether 
         if (b->thread_port != port || !b->thread) continue;
         if (resume == 2) { r = 0; break; }
         if (resume) r = ResumeThread(b->thread) == (DWORD)-1 ? 5 : 0;
-        else if (b == blk()) r = 4;                        // itself: not here (it would never come back)
+        else if (b == blk()) {                             // itself: until another one resumes it, without the lock. HIServices parks a
+            ReleaseSRWLockShared(&reg_lock);               // thread so after an exception was swallowed (its name tells it in crash
+            return SuspendThread(b->thread) == (DWORD)-1 ? 5 : 0;   // reports), and asserts that it worked: TextEdit ended
+        }
         else if (SuspendThread(b->thread) == (DWORD)-1) r = 5;
         else { CONTEXT c; c.ContextFlags = CONTEXT_CONTROL; GetThreadContext(b->thread, &c); r = 0; }
         break;
