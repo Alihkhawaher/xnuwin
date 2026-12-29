@@ -877,9 +877,9 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     if (meta.mode & MODE_SET) st->st_mode = (uint16_t)((dir ? S_IFDIR : meta.mode & MODE_FIFO ? S_IFIFO : S_IFREG) | (meta.mode & 07777));
     else st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
     if ((fi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) && !dir) st->st_mode &= ~0222;
-    extern uint32_t vfs_data_dev(void);                // inside the root: the Data volume's device (vfs.c)
+    extern uint32_t vfs_group_dev(void);               // inside the root: the volume group's device (vfs.c)
     size_t rl = strlen(root);
-    st->st_dev = wp && !_strnicmp(wp, root, rl) && (!wp[rl] || wp[rl] == '\\' || wp[rl] == '/') ? (int32_t)vfs_data_dev()
+    st->st_dev = wp && !_strnicmp(wp, root, rl) && (!wp[rl] || wp[rl] == '\\' || wp[rl] == '/') ? (int32_t)vfs_group_dev()
                                                                                                   : (int32_t)fi->dwVolumeSerialNumber;
     st->st_ino = ((uint64_t)fi->nFileIndexHigh << 32) | fi->nFileIndexLow;
     // the root folder is the Data volume's root (/System/Volumes/Data): 2, as an APFS volume's root. CoreServices
@@ -1032,7 +1032,7 @@ static void link_stat(HANDLE h, int64_t len, d_stat64 *st) {   // lstat's answer
     GetFileInformationByHandle(h, &fi);
     fi.dwFileAttributes = 0;
     fill_stat(st, &fi, NULL, FD_FILE);
-    st->st_mode = S_IFLNK | 0755; st->st_nlink = 1; st->st_dev = (int32_t)vfs_data_dev();
+    st->st_mode = S_IFLNK | 0755; st->st_nlink = 1; st->st_dev = (int32_t)vfs_group_dev();
     st->st_size = len; st->st_blocks = 0;
 }
 static int lstat_link(const char *mac, d_stat64 *st) {  // 1 = mac is a link (sidecar or NTFS), *st filled
@@ -1569,7 +1569,7 @@ void bsd_attr_parent(uint64_t ino) { attr_parent = ino; }
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 // fsgetpath on the Data volume: the macOS path of NTFS file id ino under the root folder. Its own folders show
 // as the firmlinks to them (/Users/x, as XNU's build_path gives), the rest under /System/Volumes/Data. 0, or errno
-static int data_path_from_id(uint64_t ino, char *out, size_t n) {
+int bsd_data_path_from_id(uint64_t ino, char *out, size_t n) {
     if (ino == 2) { snprintf(out, n, "/System/Volumes/Data"); return 0; }
     WCHAR *rw = wide_long(root);
     HANDLE rh = CreateFileW(rw, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -1600,8 +1600,7 @@ static int data_path_from_id(uint64_t ino, char *out, size_t n) {
 
 // "/.vol/<device>/<file id>[/rest]" (Carbon's FSRefs are opened so): the path it means. 1: it was one
 int bsd_vol_path(const char *p, char *out, size_t n) {
-    extern int vfs_fsgetpath(uint32_t, uint64_t, char *, size_t);
-    extern uint32_t vfs_data_dev(void);
+    extern int vfs_path_by_id(uint32_t, uint64_t, char *, size_t);
     char *e, *f, d[LD_PATH];
     if (strncmp(p, "/.vol/", 6)) return 0;
     uint32_t dev = (uint32_t)strtoul(p + 6, &e, 10);
@@ -1609,9 +1608,7 @@ int bsd_vol_path(const char *p, char *out, size_t n) {
     uint64_t id = !strncmp(e + 1, "@", 1) ? 2 : strtoull(e + 1, &f, 10);   // "@": the volume's root
     if (e[1] == '@') f = e + 2;
     if (f == e + 1 || (*f && *f != '/')) return 0;
-    int r = vfs_fsgetpath(dev, id, d, sizeof d);
-    if (r < 0 && dev == vfs_data_dev()) r = data_path_from_id(id, d, sizeof d);
-    if (r) return 0;
+    if (vfs_path_by_id(dev, id, d, sizeof d)) return 0;
     snprintf(out, n, "%s%s", d, f);
     return 1;
 }
@@ -1685,8 +1682,9 @@ static uint32_t attr_vol_entry(const uint32_t *al, const d_stat64 *st, const uin
 #define REF(str) do { refs[nref].at = o; refs[nref++].s = (str); o += 8; } while (0)
     if (cmn & A_CMN_RETURNED) { ret = (uint32_t *)(ent + o); memset(ent + o, 0, 20); o += 20; }
     if (cmn & A_CMN_NAME) REF(vname);
+    uint32_t vdev = sf ? *(const uint32_t *)(sf + 48) : (uint32_t)st->st_dev;   // the volume's own, not the pair's
     if (cmn & A_CMN_DEVID) PUT4(st->st_dev);
-    if (cmn & A_CMN_FSID) { PUT4(st->st_dev); PUT4(0); }
+    if (cmn & A_CMN_FSID) { PUT4(vdev); PUT4(0); }
     if (cmn & A_CMN_OBJTYPE) PUT4(2);                     // the root: VDIR
     if (vol & A_VOL_FSTYPE) PUT4(sf ? *(const uint32_t *)(sf + 60) : 0x1a);
     if (vol & A_VOL_SIGNATURE) PUT4(0x4244);              // 'BD', as APFS reports
@@ -1714,14 +1712,14 @@ static uint32_t attr_vol_entry(const uint32_t *al, const d_stat64 *st, const uin
         // / and the Data volume are a pair, as a Mac's (VOL_GROUPS, SHARED_SPACE; / SEALED): CarbonCore then takes a
         // path on Data as one under /. Without it, it cut the Data volume's mount point off "/Users/x" and read past
         // the end (FSPathMakeRef: osascript FILE, folders in /Library, apps LaunchServices looks up).
-        extern uint32_t vfs_data_dev(void);
-        int slash = sf && !strcmp((const char *)sf + 88, "/"), pair = slash || (uint32_t)st->st_dev == vfs_data_dev();
+        extern uint32_t vfs_group_dev(void);
+        int slash = sf && !strcmp((const char *)sf + 88, "/"), pair = slash || (uint32_t)st->st_dev == vfs_group_dev();
         PUT4(0x1 | 0x2 | 0x4 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x20000 | (pair ? 0x1800000 : 0) | (slash ? 0x2000000 : 0)); PUT4(0x2 | 0x100 | 0x200); PUT4(0); PUT4(0);
         PUT4(0x3ffffff); PUT4(0xfffff); PUT4(0); PUT4(0);
     }
     if (vol & A_VOL_UUID) {                                // one per volume (device), stable
         uint8_t u[16];
-        uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)st->st_dev;
+        uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)vdev;
         for (int i = 0; i < 16; i++) { h *= 0x100000001b3ull; u[i] = (uint8_t)(h >> 56); }
         u[6] = (uint8_t)((u[6] & 0x0f) | 0x40); u[8] = (uint8_t)((u[8] & 0x3f) | 0x80);
         memcpy(ent + o, u, 16); o += 16;
@@ -1817,7 +1815,10 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
         if (file & A_FILE_RSRCALLOCSIZE) PUT8(0);
     }
     if (ext & A_CMNEXT_LINKID) PUT8(st->st_ino);
-    if (ext & A_CMNEXT_REALDEVID) PUT4(st->st_dev);
+    if (ext & A_CMNEXT_REALDEVID) {
+        extern uint32_t vfs_root_dev(void);
+        PUT4((st->st_ino >> 32) == 0x0fffffff ? vfs_root_dev() : (uint32_t)st->st_dev);   // the system volume's files say the pair's
+    }
     if (ext & A_CMNEXT_CLONEID) PUT8(st->st_ino);
     if (ext & A_CMNEXT_EXT_FLAGS) PUT8(0);
 #undef PUT4
@@ -4013,11 +4014,9 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         uint64_t id = (uint64_t)a4;
         char p[LD_PATH];
         if (!buf || !fsid) { *err = D_EINVAL; return 1; }
-        extern int vfs_fsgetpath(uint32_t, uint64_t, char *, size_t);
-        extern uint32_t vfs_data_dev(void);
-        int e = vfs_fsgetpath(fsid[0], id, p, sizeof p);
-        if (e < 0 && fsid[0] == vfs_data_dev()) e = data_path_from_id(id, p, sizeof p);
-        if (e) { *err = e < 0 ? D_ENOENT : e; return 1; }
+        extern int vfs_path_by_id(uint32_t, uint64_t, char *, size_t);
+        int e = vfs_path_by_id(fsid[0], id, p, sizeof p);
+        if (e) { *err = e; return 1; }
         size_t l = strlen(p) + 1;
         if (l > (uint64_t)a2) { *err = 28; return 1; }    // ENOSPC
         memcpy(buf, p, l);

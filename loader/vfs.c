@@ -322,9 +322,30 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
 }
 
 static d_timespec ns_ts(uint64_t ns) { return (d_timespec){ (int64_t)(ns / 1000000000ull), (int64_t)(ns % 1000000000ull) }; }
+// / and the Data volume are a volume group, as on a Mac: stat gives one device for both, the Data volume's (CarbonCore
+// merges the two and takes a folder on any other device for a mount point), and the system volume's file numbers are
+// marked, so the two never clash. (statfs tells them apart: f_fsid.)
+#define SYS_INO_MARK 0x0fffffff00000000ull
+uint32_t vfs_data_dev(void);
+static uint32_t sys_dev(void) {                          // the system volume's own: 0x2000000 + mount id; 0: none
+    static uint32_t dev;
+    for (int i = 0; !dev && mt && i < mt->count; i++) if (!strcmp(mt->m[i].point, "/")) dev = 0x2000000u + (uint32_t)mt->m[i].id;
+    return dev;
+}
+uint32_t vfs_group_dev(void) { return vfs_data_dev(); }
+static uint32_t shown_dev(uint32_t dev) { return dev && dev == sys_dev() ? vfs_group_dev() : dev; }
+static uint64_t shown_ino(uint32_t dev, uint64_t ino) { return dev && dev == sys_dev() && ino > 2 && !(ino >> 32) ? ino | SYS_INO_MARK : ino; }
+// The path of a file by its number, on any of these devices. 0, or an errno
+int vfs_path_by_id(uint32_t dev, uint64_t id, char *out, size_t n) {
+    extern int bsd_data_path_from_id(uint64_t ino, char *out, size_t n);
+    if (dev != vfs_group_dev() && dev != sys_dev()) { int r = vfs_fsgetpath(dev, id, out, n); return r < 0 ? D_ENOENT : r; }
+    if (id == 2) { snprintf(out, n, "/"); return 0; }
+    if ((id & SYS_INO_MARK) == SYS_INO_MARK) return vfs_fsgetpath(sys_dev(), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
+    return bsd_data_path_from_id(id, out, n);
+}
 static void to_stat(const xw_vstat *v, d_stat64 *st) {
     memset(st, 0, sizeof *st);
-    st->st_dev = (int32_t)v->dev; st->st_mode = (uint16_t)v->mode; st->st_nlink = (uint16_t)v->nlink; st->st_ino = v->ino;
+    st->st_dev = (int32_t)shown_dev(v->dev); st->st_mode = (uint16_t)v->mode; st->st_nlink = (uint16_t)v->nlink; st->st_ino = shown_ino(v->dev, v->ino);
     st->st_uid = v->uid; st->st_gid = v->gid;
     st->st_atimespec = ns_ts(v->atime_ns); st->st_mtimespec = ns_ts(v->mtime_ns);
     st->st_ctimespec = ns_ts(v->ctime_ns); st->st_birthtimespec = ns_ts(v->btime_ns);
@@ -518,7 +539,7 @@ static int64_t getdirentries(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep)
             const uint8_t *r = dir_entry(vn, e->dir_pos - 2, &name);
             if (!r) break;
             const xw_vstat *v = (const xw_vstat *)r;
-            ino = v->ino; dt = dtype_of(v->mode);
+            ino = shown_ino(0x2000000u + (uint32_t)vn->mid, v->ino); dt = dtype_of(v->mode);
         }
         size_t nl = strlen(name);
         uint16_t reclen = (uint16_t)((8 + 8 + 2 + 2 + 1 + nl + 1 + 7) & ~7);
@@ -544,7 +565,7 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
     if (!e->dir_pos || !vn->dir) dir_load(vn, e->mac_path);
     uint64_t used = 0;
     int64_t count = 0;
-    bsd_attr_parent(vn->st.ino);                           // ATTR_CMN_PARENTID: this folder
+    bsd_attr_parent(shown_ino(vn->st.dev, vn->st.ino));                           // ATTR_CMN_PARENTID: this folder
     for (;;) {
         const char *name;
         const uint8_t *r = dir_entry(vn, e->dir_pos, &name);
@@ -868,7 +889,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
             d_stat64 *st = (d_stat64 *)(n == 470 ? a[2] : a[1]);
             to_stat(&r.st, st);
             uint32_t fv = firm_volume(dirfd, path);
-            if (fv) { st->st_dev = (int32_t)fv; st->st_ino = 2; }  // the Data or Preboot volume's root, as APFS
+            if (fv) { st->st_dev = (int32_t)(fv == DATA_DEV ? vfs_group_dev() : fv); st->st_ino = 2; }  // the Data or Preboot volume's root, as APFS
             return 1;
         }
         case 341: case 342:                                // stat64_extended(path, buf, xsec, xsec_size)
