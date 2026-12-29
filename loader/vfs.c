@@ -274,6 +274,7 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     return 0;
 }
 
+static uint32_t sys_dev(void);
 static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     char tmp[LD_PATH], cur[LD_PATH];
     memset(r, 0, sizeof *r);
@@ -284,6 +285,15 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     else snprintf(cur, sizeof cur, "%s", a);
     for (int hop = 0; hop < 32; hop++) {
         normalize(cur, r->path, sizeof r->path);
+        // /System/Cryptexes/OS and /App are links into Preboot in the system volume: known, so not asked for each time
+        if (sys_dev() && !strncmp(r->path, "/System/Cryptexes/", 18)) {
+            size_t k = !strncmp(r->path + 18, "OS", 2) ? 20 : !strncmp(r->path + 18, "App", 3) ? 21 : 0;
+            if (k && (r->path[k] == '/' || (!r->path[k] && follow))) {
+                snprintf(cur, sizeof cur, "/System/Volumes/Preboot%s", r->path + 7);
+                snprintf(r->path, sizeof r->path, "%s", cur);
+                r->redirected = 1;
+            }
+        }
         const char *rel;
         if (!(r->mid = find_mount(r->path, &rel))) {      // NTFS's (the data volume's folders)
             if (ntfs_link_on_way(r->path, follow, cur, sizeof cur)) { r->redirected = 1; continue; }
@@ -339,7 +349,7 @@ uint32_t vfs_group_dev(void) { return vfs_data_dev(); }
 #define GRAFT_INO_MARK 0x0eff000000000000ull
 static int is_graft(uint32_t dev) {
     if (dev >> 24 == 2) for (int i = 0; mt && i < mt->count; i++)
-        if ((uint32_t)mt->m[i].id == (dev & 0xffffff)) return !strncmp(mt->m[i].point, "/System/Cryptexes/", 18);
+        if ((uint32_t)mt->m[i].id == (dev & 0xffffff)) return !strncmp(mt->m[i].point, "/System/Volumes/Preboot/Cryptexes/", 34);
     return 0;
 }
 static uint32_t shown_dev(uint32_t dev) { return dev && dev == sys_dev() ? vfs_group_dev() : is_graft(dev) ? PREBOOT_DEV : dev; }
@@ -352,7 +362,7 @@ int vfs_path_by_id(uint32_t dev, uint64_t id, char *out, size_t n) {
     extern int bsd_data_path_from_id(uint64_t ino, char *out, size_t n);
     if (dev == PREBOOT_DEV) {
         if (id == 2) { snprintf(out, n, "/System/Volumes/Preboot"); return 0; }
-        if (id >> 48 != GRAFT_INO_MARK >> 48) return D_ENOENT;
+        if (id >> 48 != GRAFT_INO_MARK >> 48) return bsd_data_path_from_id(id, out, n);
         return vfs_fsgetpath(0x2000000u + (uint32_t)(id >> 32 & 0xffff), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
     }
     if (dev != vfs_group_dev() && dev != sys_dev()) { int r = vfs_fsgetpath(dev, id, out, n); return r < 0 ? D_ENOENT : r; }
@@ -636,7 +646,7 @@ static void dev_name(uint32_t dev, char *out, size_t n) { snprintf(out, n, "/dev
 static void fill_root_statfs(uint8_t *s) { char d[32]; dev_name(vfs_root_dev(), d, sizeof d); fill_statfs(s, "apfs", "/", d, 0x5000, vfs_root_dev()); }
 static void fill_preboot_statfs(uint8_t *s);
 static void fill_mount_statfs(uint8_t *s, const char *point, int mid) {
-    if (!strncmp(point, "/System/Cryptexes/", 18)) { fill_preboot_statfs(s); return; }
+    if (!strncmp(point, "/System/Volumes/Preboot/Cryptexes/", 34)) { fill_preboot_statfs(s); return; }
     char d[32]; dev_name(0x2000000u + (uint32_t)mid, d, sizeof d);
     fill_statfs(s, "apfs", point, d, 0x1001, 0x2000000u + (uint32_t)mid);
 }
@@ -744,7 +754,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         if (count < fit) { if (s) vfs_fill_data_statfs(s + 2168 * count); count++; }
         if (count < fit) { if (s) fill_preboot_statfs(s + 2168 * count); count++; }
         for (int i = 0; mt && i < mt->count; i++) {
-            if (!strcmp(mt->m[i].point, "/") || !strncmp(mt->m[i].point, "/System/Cryptexes/", 18)) continue;
+            if (!strcmp(mt->m[i].point, "/") || !strncmp(mt->m[i].point, "/System/Volumes/Preboot/Cryptexes/", 34)) continue;
             if (count < fit && s) fill_mount_statfs(s + 2168 * count, mt->m[i].point, mt->m[i].id);
             if (count < fit) count++;
         }

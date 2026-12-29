@@ -1781,9 +1781,10 @@ static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_
 //   receives it and the service the port is (named from launchd's lookup replies), its XPC keys, what it received.
 // XNUWIN_TRACE_MIN_US=n: only calls that took at least n us (default 0: every call)
 // XNUWIN_TRACE_STACK_US=n: the macOS callers of calls that took at least n us (default 10000)
+// XNUWIN_TRACE_DEPTH=n: how many callers (default 8)
 // XNUWIN_TRACE_ONLY=a|b: only processes whose command line has one of these
 // tools/dev/trace.ps1 merges a folder's files into one timeline and filters it.
-static int64_t trace_min_us, trace_stack_us = 10000;
+static int64_t trace_min_us, trace_stack_us = 10000, trace_depth = 8;
 static double trace_us_per_tick;
 static int64_t tr_now_us(void) {
     LARGE_INTEGER c; QueryPerformanceCounter(&c);
@@ -1794,7 +1795,7 @@ static void tr_callers(char *o, size_t n, const uint64_t *gf) {
     uint64_t pc = gf[1], fp = gf[0];
     size_t l = 0;
     o[0] = 0;
-    for (int depth = 0; depth < 8 && pc && l + 2 < n; depth++) {
+    for (int depth = 0; depth < trace_depth && pc && l + 2 < n; depth++) {
         uint64_t off = 0;
         char sym[160];
         const char *f = bsd_mapping_at(pc, &off);
@@ -1840,7 +1841,7 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
     if (dur < 0) snprintf(res, sizeof res, "-");
     else if (cls == SYSCALL_CLASS_UNIX && r.err) snprintf(res, sizeof res, "errno %lld", (long long)r.val);
     else snprintf(res, sizeof res, "0x%llx", (unsigned long long)r.val);
-    char callers[640] = "";
+    char callers[4096] = "";
     if ((dur < 0 || dur >= trace_stack_us) && b->gate_frame) tr_callers(callers, sizeof callers, b->gate_frame);
     char line[2048];
     int len = snprintf(line, sizeof line, "%lld\t%lu\t%d\t%lu\t%s\t%s\t%lld\t%s\t%s\t%s\n", (long long)t0,
@@ -2016,6 +2017,7 @@ void kern_init(void) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
         trace_us_per_tick = 1e6 / (double)f.QuadPart;
         if (getenv("XNUWIN_TRACE_MIN_US")) trace_min_us = atoll(getenv("XNUWIN_TRACE_MIN_US"));
+        if (getenv("XNUWIN_TRACE_DEPTH")) trace_depth = atoll(getenv("XNUWIN_TRACE_DEPTH"));
         if (getenv("XNUWIN_TRACE_STACK_US")) trace_stack_us = atoll(getenv("XNUWIN_TRACE_STACK_US"));
         char fn[MAX_PATH + 64];
         snprintf(fn, sizeof fn, "%s\\trace-%lu.log", td, (unsigned long)GetCurrentProcessId());

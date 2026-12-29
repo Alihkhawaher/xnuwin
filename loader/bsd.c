@@ -881,6 +881,7 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     size_t rl = strlen(root);
     st->st_dev = wp && !_strnicmp(wp, root, rl) && (!wp[rl] || wp[rl] == '\\' || wp[rl] == '/') ? (int32_t)vfs_group_dev()
                                                                                                   : (int32_t)fi->dwVolumeSerialNumber;
+    if (wp && !_strnicmp(wp, root, rl) && !_stricmp(wp + rl, "\\System\\Volumes\\Preboot\\Cryptexes")) st->st_dev = 0x1000003;   // Preboot's (vfs.c)
     st->st_ino = ((uint64_t)fi->nFileIndexHigh << 32) | fi->nFileIndexLow;
     // the root folder is the Data volume's root (/System/Volumes/Data): 2, as an APFS volume's root. CoreServices
     // builds its file-id tree up the parent ids to 2, so a volume root with another id breaks file reference URLs
