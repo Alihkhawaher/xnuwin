@@ -579,7 +579,10 @@ static void timer_arm(knote *k) {        // lock held
     k->count = 0; k->active = 0; kn_upd(k);
     if (f & NOTE_ABSOLUTE) {
         k->period = 0;
-        if (f & (NOTE_MACHTIME | NOTE_MACH_CONTINUOUS_TIME)) k->deadline = ns ? ns : 1;
+        // Only NOTE_MACHTIME means mach time. libdispatch's wall-clock timers have NOTE_NSECONDS | NOTE_MACH_CONTINUOUS_TIME:
+        // the time of day in ns, counted through sleep. Taken for mach time they were due in 57 years, and came only when
+        // another timer of the program woke libdispatch: the menu bar's clock stood still.
+        if (f & NOTE_MACHTIME) k->deadline = ns ? ns : 1;
         else { uint64_t w = wall_ns(); k->deadline = now + (ns > w ? ns - w : 0); }
     } else {
         k->period = (k->kev.flags & EV_ONESHOT) ? 0 : ns;
