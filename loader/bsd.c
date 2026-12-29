@@ -2945,6 +2945,7 @@ static void exec_wait_and_exit(HANDLE child) {
 #define PSA_SETSIGDEF 0x04
 #define PSA_SETSIGMASK 0x08
 #define PSA_SETEXEC 0x40
+static int folder_at(const char *p, char mac[LD_PATH], char win[LD_PATH], int *vc);
 #define PSA_SETSID 0x400
 #define PSA_CLOEXEC_DEFAULT 0x4000
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
@@ -2982,7 +2983,9 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     int temp[16], ntemp = 0;           // fds we open here for it, closed once it runs
     for (int i = 0; i < MAX_FDS; i++)
         map[i] = fds[i].kind != FD_FREE && !fds[i].cloexec && !(flags & PSA_CLOEXEC_DEFAULT) ? i : -1;
-    char cwd[LD_PATH] = "";
+    char cwd[LD_PATH] = "", vcwd[LD_PATH] = "";   // where it starts, if not where we are: Windows' folder, and the one in a mount
+    int vc = 0;
+    if (blk()->tcwd) { int e2 = folder_at(".", vcwd, cwd, &vc); if (e2) return e2; }
     if (fa && fa_size >= 8) {
         int cnt = *(const int32_t *)(fa + 4);
         uint64_t asz = cnt > 0 ? (fa_size - 8) / (uint64_t)cnt : 0;
@@ -3005,9 +3008,11 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
                 break;
             }
             case 3: if (fd >= 0 && fd < MAX_FDS && fds[fd].kind != FD_FREE) map[fd] = fd; break;   // PSFA_INHERIT
-            case 5: {                  // PSFA_CHDIR {path}
-                char ab[LD_PATH];
-                win_path(mac_abs((const char *)(a + 4), ab, sizeof ab), cwd, sizeof cwd);
+            case 5: case 6: {          // PSFA_CHDIR {fd unused, path}, PSFA_FCHDIR {fd}
+                fdent *fe = type == 6 ? fd_get(fd) : NULL;
+                if (type == 6 && (!fe || !fe->mac_path)) return D_EBADF;
+                int e2 = folder_at(fe ? fe->mac_path : (const char *)(a + 8), vcwd, cwd, &vc);
+                if (e2) return e2;
                 break;
             }
             }
@@ -3050,14 +3055,15 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     }
     uint32_t cflags = cred ? *(const uint32_t *)cred : 0;
     int set_uid = (cflags & 0x10000) || (cflags & 1), set_login = (cflags & 0x80000) && cred[84];
-    if (set_uid || set_login || set_audit) {
+    if (set_uid || set_login || set_audit || cwd[0]) {
         char *blk = GetEnvironmentStringsA();
         size_t len = 0;
         for (char *e = blk; *e; e += strlen(e) + 1) len += strlen(e) + 1;
-        wenv = malloc(len + 400);
+        wenv = malloc(len + 420 + sizeof vcwd);
         size_t o = 0;
         for (char *e = blk; *e; e += strlen(e) + 1)
-            if (!(set_uid && !_strnicmp(e, "XNUWIN_UID=", 11)) && !(set_audit && !_strnicmp(e, "XNUWIN_AUDIT=", 13)) && !(set_login && !_strnicmp(e, "XNUWIN_LOGIN=", 13))) { strcpy(wenv + o, e); o += strlen(e) + 1; }
+            if (!(cwd[0] && !_strnicmp(e, "XNUWIN_VCWD=", 12)) && !(set_uid && !_strnicmp(e, "XNUWIN_UID=", 11)) && !(set_audit && !_strnicmp(e, "XNUWIN_AUDIT=", 13)) && !(set_login && !_strnicmp(e, "XNUWIN_LOGIN=", 13))) { strcpy(wenv + o, e); o += strlen(e) + 1; }
+        if (cwd[0] && vc) o += (size_t)sprintf(wenv + o, "XNUWIN_VCWD=%s", vcwd) + 1;
         if (set_uid) o += (size_t)sprintf(wenv + o, "XNUWIN_UID=%u", *(const uint32_t *)(cred + 4)) + 1;
         if (set_login) o += (size_t)snprintf(wenv + o, 300, "XNUWIN_LOGIN=%.255s", (const char *)(cred + 84)) + 1;
         wenv[o] = 0;
@@ -3580,8 +3586,58 @@ static void exe_uuid(const char *path, uint32_t len, uint8_t out[16]) {
 // ---- dispatch ---------------------------------------------------------------------------------
 // Returns 1 if handled; *val/*err as for a Darwin syscall.
 static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
+// ---- a thread's own current directory: __pthread_chdir(path) 348, __pthread_fchdir(fd) 349 (-1: the process's again) ----------
+// NSTask sets one around its posix_spawn when its program is to start in a folder, and starts nothing when it can't:
+// Chess had no engine. The thread's relative paths are made absolute before anything else sees them.
+static const char *thread_abs(const char *cwd, const char *p, char *out, size_t n) {
+    if (!p || p[0] == '/' || !p[0]) return p;
+    snprintf(out, n, "%s%s%s", cwd, strcmp(p, ".") && cwd[1] ? "/" : "", strcmp(p, ".") ? p : "");
+    return out;
+}
+// The folder at p for a chdir: its macOS path, what Windows' own current directory is there, and whether it is in a mount (vc)
+static int folder_at(const char *p, char mac[LD_PATH], char win[LD_PATH], int *vc) {
+    char ab[LD_PATH], tb[LD_PATH], fl[LD_PATH];
+    const char *own = blk()->tcwd;
+    if (!p || !p[0]) return D_ENOENT;
+    int r = vfs_folder(mac_abs(own ? thread_abs(own, p, tb, sizeof tb) : p, ab, sizeof ab), mac, LD_PATH);
+    if (r < 0) return -r;
+    *vc = r;
+    if (r) { win_path("/", win, LD_PATH); return 0; }
+    win_path(follow_links(mac, fl, sizeof fl), win, LD_PATH);
+    DWORD at = GetFileAttributesA(win);
+    if (at == INVALID_FILE_ATTRIBUTES) return errno_from_win(GetLastError());
+    return at & FILE_ATTRIBUTE_DIRECTORY ? 0 : D_ENOTDIR;
+}
+static int thread_chdir(const char *p) {
+    char mac[LD_PATH], win[LD_PATH];
+    int vc, e = folder_at(p, mac, win, &vc);
+    if (e) return e;
+    free(blk()->tcwd);
+    blk()->tcwd = strdup(mac);
+    return 0;
+}
+static __attribute__((noinline)) int in_thread_cwd(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
+    const char *cwd = blk()->tcwd;
+    int64_t a[6] = { a1, a2, a3, a4, a5, a6 };
+    int p = -1, q = -1, at = 0;                            // where its paths are; at: each after its folder's fd
+    switch (n) {
+    case 5: case 10: case 12: case 14: case 15: case 16: case 33: case 34: case 56: case 58: case 59: case 132: case 136: case 137: case 138:
+    case 157: case 188: case 190: case 191: case 200: case 220: case 221: case 234: case 236: case 238: case 240: case 277: case 279:
+    case 280: case 282: case 292: case 338: case 340: case 341: case 342: case 345: case 364: case 398: p = 0; break;
+    case 57: case 244: p = 1; break;
+    case 9: case 128: case 223: p = 0; q = 1; break;
+    case 463: case 464: case 466: case 467: case 468: case 469: case 470: case 472: case 473: case 475: case 476: case 480: case 524: p = 1; at = 1; break;
+    case 474: case 517: p = 2; at = 1; break;
+    case 462: case 465: case 471: case 488: p = 1; q = 3; at = 1; break;
+    }
+    char pb[LD_PATH], qb[LD_PATH];
+    if (p >= 0 && (!at || (int32_t)a[p - 1] == AT_FDCWD)) a[p] = (int64_t)thread_abs(cwd, (const char *)a[p], pb, sizeof pb);
+    if (q >= 0 && (!at || (int32_t)a[q - 1] == AT_FDCWD)) a[q] = (int64_t)thread_abs(cwd, (const char *)a[q], qb, sizeof qb);
+    return bsd_call(n, a[0], a[1], a[2], a[3], a[4], a[5], val, err);
+}
+
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
-    int r = bsd_call(n, a1, a2, a3, a4, a5, a6, val, err);
+    int r = blk()->tcwd ? in_thread_cwd(n, a1, a2, a3, a4, a5, a6, val, err) : bsd_call(n, a1, a2, a3, a4, a5, a6, val, err);
     fd_moved(n, (int32_t)a1, a3, *val, *err);
     return r;
 }
@@ -4420,6 +4476,16 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         WCHAR *x = wide_long(w1), *y = wide_long(w2);
         if (!CreateHardLinkW(y, x, NULL)) *err = errno_from_win(GetLastError());
         free(x); free(y);
+        return 1;
+    }
+    case 348:                                              // __pthread_chdir(path)
+        *err = thread_chdir((const char *)a1);
+        return 1;
+    case 349: {                                            // __pthread_fchdir(fd)
+        if ((int32_t)a1 == -1) { free(blk()->tcwd); blk()->tcwd = NULL; return 1; }
+        fdent *e = fd_get(a1);
+        if (!e || !e->mac_path) { *err = D_EBADF; return 1; }
+        *err = thread_chdir(e->mac_path);
         return 1;
     }
     case 13: {                                             // fchdir(fd): fts (ls -R, find) walks with it

@@ -158,6 +158,7 @@ int shreg_enabled(void);
 void vfs_init(void);
 int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, int *err);   // 1: handled
 const char *vfs_cwd_at(void);
+int vfs_folder(const char *mac, char *path, size_t n);         // for chdir: 1 in a mount, 0 not, < 0 -errno; path: where it is
 const char *vfs_cwd(void);             // the current directory when it is in a mount, else NULL
 void vfs_retain(vnode *vn);
 void vfs_release(vnode *vn);

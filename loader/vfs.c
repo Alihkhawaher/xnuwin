@@ -276,6 +276,13 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
 }
 
 static uint32_t sys_dev(void);
+static int resolve(int64_t dirfd, const char *path, int follow, vres *r);
+int vfs_folder(const char *mac, char *path, size_t n) {
+    vres r;
+    int in = resolve(AT_FDCWD, mac, 1, &r);
+    snprintf(path, n, "%s", r.path);
+    return !in ? 0 : r.err ? -r.err : (r.st.mode & S_IFMT) != S_IFDIR ? -D_ENOTDIR : 1;
+}
 static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     char tmp[LD_PATH], cur[LD_PATH];
     memset(r, 0, sizeof *r);

@@ -25,6 +25,7 @@
 #include "mem.h"
 #include "../common/proto.h"
 #include <psapi.h>
+int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 
 #define FORK_MAGIC 0x4B524F46u          // "FORK"
 #define MAX_FORK_FDS 2560               // MAX_FDS (bsd.h)
@@ -51,7 +52,7 @@ typedef struct {
     fork_fmap maps[2048];               // which file is mapped where (crash reports)
     int nfviews;
     fork_fview fviews[512];             // read-only file views: mapped again in the child, first
-    char cwd[1024];
+    char cwd[1024], tcwd[1024];        // the process's, and the forking thread's own: the child starts there
     int nregions;
     mregion regions[MEM_MAX_REGIONS];
     int nfds;
@@ -219,6 +220,7 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     fb->nfviews = bsd_fview_export(fb->fviews, 512);   // their handles inheritable until the child has started
     memcpy(fb->preg, pr, fb->preg_size);
     GetCurrentDirectoryA(sizeof fb->cwd, fb->cwd);
+    snprintf(fb->tcwd, sizeof fb->tcwd, "%s", b->tcwd ? b->tcwd : "");
     { extern uint64_t shreg_base(void); fb->shreg_base = shreg_base(); }
     fb->nregions = mem_snapshot(fb->regions, MEM_MAX_REGIONS);
     uint64_t tf = prof_now();
@@ -458,6 +460,8 @@ void fork_child_finish(swapblk *b) {
     bsd_import_maps(fb->maps, fb->nmaps);
     if (fb->shreg_base) { extern void shreg_fork_child(HANDLE); shreg_fork_child(parent); }
     SetCurrentDirectoryA(fb->cwd);
+    b->tcwd = NULL;
+    if (fb->tcwd[0]) { int64_t v; int e; bsd_syscall(12, (int64_t)(uintptr_t)fb->tcwd, 0, 0, 0, 0, 0, &v, &e); }
     tmark("child: files, shared region");
     xnuwin_stack_lo = fb->stack_lo; xnuwin_stack_hi = fb->stack_hi;
 

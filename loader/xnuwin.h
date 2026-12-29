@@ -93,6 +93,7 @@ typedef struct swapblk {
     // XNUWIN_TRACE_DIR (kern.c): what the current call adds to its record (a Mach message's ids, peers, XPC keys)
     char tr_detail[384];
     int tr_dlen;
+    char *tcwd;                        // this thread's own current directory (__pthread_chdir), or NULL: the process's
 } swapblk;
 
 // inject.c's hooks write loaded[] by its offset: what they write to a slot is then what the TEB "was loaded with",
