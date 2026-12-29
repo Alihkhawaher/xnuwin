@@ -359,6 +359,8 @@ static void sr_sub(port *p, int n) {
         static int keep = -1;          // XNUWIN_KEEP_MEMENTRIES=1: kept to the end, as before
         if (keep < 0) keep = getenv("XNUWIN_KEEP_MEMENTRIES") != NULL;
         if (!keep && p->ko == KO_MEMENTRY && p->section) { CloseHandle(p->section); p->section = NULL; }
+        extern void ios_port_unused(port *p);
+        if (p->ko == KO_IOSURFACE) ios_port_unused(p);
         if (p->ko == KO_FILEPORT) {    // a fileport nobody holds: its file or socket goes
             extern void fileport_sock_close(uint64_t s);
             if (p->section) { CloseHandle(p->section); p->section = NULL; }
@@ -1455,6 +1457,7 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
     free(t->ents); t->ents = NULL; t->cap = 0;
     free(t->hx); t->hx = NULL; t->hcap = t->hfill = 0;
     port_kill(t->self);
+    ios_task_gone(t);
     if (t->mac_pid == 1 && bootstrap_port != lite_bootstrap) {   // launchd gone: launchd-lite again
         int other = 0;
         for (task *o = tasks; o; o = o->next) other |= !o->dead && o->mac_pid == 1;
