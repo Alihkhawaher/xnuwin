@@ -1723,7 +1723,7 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         FAIL(D_ENOTSUP);
     case 381:                          // __mac_syscall(policy, call, arg): MAC policy calls
         // the Sandbox policy: there is none to enforce here, so sandbox_init and sandbox_check
-        // succeed (allowed), as with no sandbox. Other policies (AMFI, Quarantine): not there.
+        // succeed (allowed), as with no sandbox. Other policies (Quarantine; most of AMFI): not there.
         // One exception: SIP. libsystem's rootless_check_trusted asks the Sandbox policy
         // (sandbox_check, call 2) whether "file-write-data" to a file is denied; launchd takes
         // a daemon for a system service only if its plist is (sip_denies_write).
@@ -1732,6 +1732,12 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
             const char *op = x && a2 == 2 && x[2] && readable_mem((void *)x[2], 24) ? (const char *)x[2] : "";
             b->tr_dlen = snprintf(b->tr_detail, sizeof b->tr_detail, "%.12s call %lld (%llx, %llx, %llx) %.60s", (const char *)a1, (long long)a2,
                                   x ? (unsigned long long)x[0] : 0, x ? (unsigned long long)x[1] : 0, x ? (unsigned long long)x[2] : 0, op);
+        }
+        // AMFI's call 0x5a, amfi_check_dyld_policy_self {what the program is, where the answer goes}: what dyld may do in
+        // this process: @ paths, DYLD_ variables, inserted libraries (which may be missing) and their interposing, as on a
+        // Mac whose SIP lets one debug. Unanswered, dyld allows nothing and leaves DYLD_INSERT_LIBRARIES out without a word.
+        if (a1 && a2 == 0x5a && a3 && !strcmp((const char *)a1, "AMFI") && ((uint64_t *)a3)[1]) {
+            *(uint64_t *)((uint64_t *)a3)[1] = 0x7f; r.val = 0; break;
         }
         if (a1 && !strcmp((const char *)a1, "Sandbox")) {
             if (a2 == 2 && a3) sip_check((uint64_t *)a3);
