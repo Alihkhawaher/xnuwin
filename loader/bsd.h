@@ -39,6 +39,7 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_KQUEUE: kqueue(): its knotes are kq (bsd.c, "kqueue"; h is NUL)
 // FD_SOCKET: a socket (sock.c): h is a Winsock socket, always non-blocking underneath
 // FD_NECP: necp_open's fd (necp.c): priv is its clients (h is NUL)
+#define MAX_FDS 256
 enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP };
 typedef struct vnode vnode;
 typedef struct {

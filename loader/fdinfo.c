@@ -91,8 +91,8 @@ static int fdtype(int kind) {          // PROX_FDTYPE_*
 static void vnode_path(HANDLE p, const fdent *e, char *out, size_t n) {
     get_str(p, (uint64_t)(uintptr_t)e->mac_path, out, n);
     if (out[0]) return;
-    const char *d = e->kind == FD_CONSOLE ? "/dev/console" : e->kind == FD_NULL ? "/dev/null" : e->kind == FD_ZERO ? "/dev/zero" :
-                    e->kind == FD_RANDOM ? "/dev/random" : e->kind == FD_FSEVENTS ? "/dev/fsevents" : "";
+    const char *d = e->kind == FD_CONSOLE ? "/dev/console" : e->kind == FD_NULL ? "/dev/null" :
+                    e->kind == FD_FSEVENTS ? "/dev/fsevents" : "";
     snprintf(out, n, "%s", d);
 }
 

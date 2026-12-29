@@ -8,6 +8,14 @@ static void proc_name(task *t, task *par) {            // its program's file nam
     snprintf(t->comm, sizeof t->comm, "%s", t->path[0] ? (s ? s + 1 : t->path) : par ? par->comm : "");
 }
 
+// What it says its parent is: launchd has none (pgrep and pkill walk up the parents to 0, and never ended), and a
+// process whose parent ended is launchd's
+static DWORD parent_of(task *t) {
+    if (MACPID(t) == 1) return 0;
+    for (task *p = tasks; p; p = p->next) if (!p->dead && MACPID(p) == t->ppid) return t->ppid;
+    return 1;
+}
+
 // The live processes, or the one with this macOS pid. tasks has the newest first: after an execve (one pid, two Windows
 // processes) that is the new image, and the old one, which only waits for it, is left out.
 static uint8_t *proc_list(DWORD pid, uint32_t *len) {
@@ -21,7 +29,7 @@ static uint8_t *proc_list(DWORD pid, uint32_t *len) {
         if (n == cap) v = realloc(v, sizeof *v * (cap = cap ? 2 * cap : pid ? 1 : 128));
         xw_proc *p = &v[n++];
         memset(p, 0, sizeof *p);
-        p->winpid = t->pid; p->pid = MACPID(t); p->ppid = t->ppid;
+        p->winpid = t->pid; p->pid = MACPID(t); p->ppid = parent_of(t);
         p->pgid = t->pgid ? t->pgid : p->pid; p->sid = t->sid;
         p->uid = t->uid; p->ruid = t->ruid_diff ? t->ruid : t->uid;
         p->tdev = t->tdev; p->start = t->start; p->nthreads = (uint32_t)t->nthreads;
@@ -33,11 +41,24 @@ static uint8_t *proc_list(DWORD pid, uint32_t *len) {
 }
 
 // Threads: from one picture of the system, kept for half a second (ps and top ask about every thread in a row)
+// It takes 5-20 ms (thousands of threads), so conn_main takes it before the big lock (picture_first) when a request will want it
+static wp_proc *pic; static ULONGLONG pic_at;
 static const wp_proc *proc_picture(void) {
-    static wp_proc *snap;
-    static ULONGLONG at;
-    if (!snap || GetTickCount64() - at > 500) { free(snap); snap = wp_snapshot(); at = GetTickCount64(); }
-    return snap;
+    if (!pic) { pic = wp_snapshot(); pic_at = GetTickCount64(); }
+    return pic;
+}
+static void picture_first(const uint8_t *msg, uint32_t len) {
+    static SRWLOCK one = SRWLOCK_INIT;
+    if (len < 36) return;
+    int id = ((const mach_msg_header_t *)msg)->msgh_id;
+    if (id != 3612 && !(id == 3405 && *(const uint32_t *)(msg + 32) == 10)) return;   // thread_info; task_info(TASK_SCHED_TIMESHARE_INFO)
+    AcquireSRWLockExclusive(&one);
+    if (!pic || GetTickCount64() - pic_at > 500) {
+        wp_proc *n = wp_snapshot(), *old;
+        AcquireSRWLockExclusive(&L); old = pic; pic = n; pic_at = GetTickCount64(); ReleaseSRWLockExclusive(&L);
+        free(old);
+    }
+    ReleaseSRWLockExclusive(&one);
 }
 
 static void put_time(int32_t *w, uint64_t t100) {      // time_value_t: seconds, microseconds

@@ -103,7 +103,6 @@ static void audit_change(uint32_t auid, uint32_t asid) {
 #define GID (UID ? 20u : 0u)
 
 // ---- fd table ------------------------------------------------------------------------
-#define MAX_FDS 256
 static fdent fds[MAX_FDS];
 static SRWLOCK fd_lock = SRWLOCK_INIT;
 static char root[LD_PATH];
