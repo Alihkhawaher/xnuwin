@@ -28,7 +28,6 @@
 #include "../common/timeres.h"
 
 static int verbose;
-static uint32_t cur_op; static unsigned long cur_pid;   // -v: the request being served (port_kill's log says who)
 #define LOG(...)  do { fprintf(stderr, "[xnuwin-server] " __VA_ARGS__); fflush(stderr); } while (0)
 #define VLOG(...) do { if (verbose) LOG(__VA_ARGS__); } while (0)
 
@@ -197,12 +196,73 @@ struct kmsg {
 };
 
 static SRWLOCK L = SRWLOCK_INIT;   // the big lock
+// Taken and left through these: with XNUWIN_SERVER_STATS a hold of 3 ms or more is written down with its request. Everyone
+// waits meanwhile, and a sound's cycle is only 10.7 ms: holds of 20-120 ms were gaps in every sound.
+static int stats_on;
+static FILE *stats_f;
+static uint32_t cur_op; static unsigned long cur_pid;   // -v: the request being served (port_kill's log says who)
+static __declspec(thread) int64_t l_since;
+static __declspec(thread) uint32_t l_op; static __declspec(thread) unsigned long l_pid;
+static __declspec(thread) int32_t l_msg;
+static int64_t l_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static void l_held(void) {
+    static int64_t f; if (!f) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); f = q.QuadPart; }
+    int64_t us = (l_now() - l_since) * 1000000 / f;
+    if (us >= 3000) fprintf(stats_f, "held %lld us: op %u msg %d of pid %lu\n", (long long)us, l_op, l_msg, l_pid);
+}
+static volatile LONG l_holder; static volatile LONG64 l_from;    // for the watchdog: who has it, since when
+static void l_lock(void) { AcquireSRWLockExclusive(&L); if (stats_on) { l_from = l_since = l_now(); l_holder = (LONG)GetCurrentThreadId(); } }
+// XNUWIN_SERVER_STATS: every ms, whether someone has held the lock for 4 ms; if so, what that thread is doing (module+offset, innermost first)
+static DWORD WINAPI l_watch(LPVOID p) {
+    (void)p;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); LONG64 seen = 0;
+    HANDLE tm = CreateWaitableTimerExA(NULL, NULL, 0x2, TIMER_ALL_ACCESS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    for (;;) {
+        LARGE_INTEGER due; due.QuadPart = -10000; SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(tm, INFINITE);
+        LONG id = l_holder; LONG64 from = l_from;
+        if (!id || from == seen || (l_now() - from) * 1000 / f.QuadPart < 4) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, (DWORD)id);
+        if (!h) continue;
+        DWORD64 pcs[16]; int n = 0; __declspec(align(16)) CONTEXT c; c.ContextFlags = CONTEXT_FULL;
+        if (SuspendThread(h) != (DWORD)-1) {
+            if (l_holder == id && l_from == from && GetThreadContext(h, &c))
+                while (n < 16 && c.Rip) {
+                    pcs[n++] = c.Rip;
+                    DWORD64 base; PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+                    if (!fn) { c.Rip = *(DWORD64 *)c.Rsp; c.Rsp += 8; continue; }
+                    void *hd; DWORD64 fr; RtlVirtualUnwind(0, base, c.Rip, fn, &c, &hd, &fr, NULL);
+                }
+            ResumeThread(h);
+        }
+        CloseHandle(h);
+        if (!n) continue;
+        seen = from;
+        char line[1200]; int k = snprintf(line, sizeof line, "holder:");
+        for (int i = 0; i < n && k < 1100; i++) {
+            HMODULE m = NULL; char name[MAX_PATH] = "?"; GetModuleHandleExA(6, (const char *)pcs[i], &m);
+            if (m) GetModuleFileNameA(m, name, sizeof name);
+            const char *b = strrchr(name, '\\'); k += snprintf(line + k, sizeof line - (size_t)k, " %s+%llx", b ? b + 1 : name, (unsigned long long)(pcs[i] - (DWORD64)m));
+        }
+        fprintf(stats_f, "%s\n", line);
+    }
+}
+static void l_unlock(void) { if (stats_on) { l_holder = 0; l_held(); } ReleaseSRWLockExclusive(&L); }
+static BOOL l_sleep(CONDITION_VARIABLE *cv, DWORD ms) {
+    if (stats_on) { l_holder = 0; l_held(); }
+    BOOL ok = SleepConditionVariableSRW(cv, &L, ms, 0);
+    if (stats_on) { DWORD e = GetLastError(); l_from = l_since = l_now(); l_holder = (LONG)GetCurrentThreadId(); SetLastError(e); }
+    return ok;
+}
 static task *tasks;
 static port *host_port, *bootstrap_port, *clock_ports[2];
 static port *lite_bootstrap;           // xnuwin-server's own (launchd-lite): the bootstrap port while no launchd runs
 static port *ld_ports[32];             // launchd ports seen as daemons' bootstrap ports (see live_bootstrap)
 static int ld_n;
-static CONDITION_VARIABLE proc_cv = CONDITION_VARIABLE_INIT;   // a task got its macOS pid, or died (OP_PROC_WATCH)
+// One per macOS pid (hashed): with one for all, each program's start or end woke hundreds of threads, 5-20 ms in the big lock
+static CONDITION_VARIABLE proc_cvs[1024];
+#define proc_cv(mac) proc_cvs[(mac) & 1023]
+//   // a task got its macOS pid, or died (OP_PROC_WATCH)
 static uint32_t task_seq;
 // Users' logins: the launchd domain a login's bootstrap port names (gui/<uid>, set by the session stand-in or
 // loginwindow) and its audit session. A program started from Windows as that user joins it (OP_AUDIT 6).
@@ -517,7 +577,7 @@ static void timer_arm(port *p, uint64_t ns);
 static void CALLBACK timer_fired(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WAIT tp, TP_WAIT_RESULT r) {
     (void)inst; (void)tp; (void)r;
     port *p = ctx;
-    AcquireSRWLockExclusive(&L);
+    l_lock();
     uint64_t now = ft_now();
     // armed, and due; else (early, or re-armed later after this callback was queued) wait the rest
     if (!p->dead && p->timer_due && now < p->timer_due) { uint64_t due = p->timer_due; timer_arm(p, (due - now) * 100); p->timer_due = due; }
@@ -530,7 +590,7 @@ static void CALLBACK timer_fired(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WAIT
         m->local_type = PORT_SEND;
         enqueue(p, m);
     }
-    ReleaseSRWLockExclusive(&L);
+    l_unlock();
 }
 // WindowServer sets one for each display update, just before the next vblank: a threadpool timer, which fires on
 // Windows' 15.6 ms tick whatever the timer resolution, came 8 ms late on average and up to 16, past the vblank,
@@ -570,7 +630,7 @@ static entry *set_wait(task *t, port *set, uint32_t set_name, ULONGLONG deadline
             if (now >= deadline) break;
             left = (DWORD)(deadline - now);
         }
-        SleepConditionVariableSRW(&set->cv, &L, left, 0);
+        l_sleep(&set->cv, left);
         entry *s = ent_get(t, set_name);
         if (!s || s->p != set || !s->recv) return NULL;
     }
@@ -747,7 +807,7 @@ static int msg_receive(task *t, uint32_t name, uint32_t option, uint32_t rcv_siz
             if (now >= deadline) break;
             left = (DWORD)(deadline - now);
         }
-        if (!SleepConditionVariableSRW(&p->cv, &L, left, 0) && GetLastError() == ERROR_TIMEOUT) break;
+        if (!l_sleep(&p->cv, left) && GetLastError() == ERROR_TIMEOUT) break;
     }
     e = ent_get(t, name);              // the right may have moved while we slept
     if (!e || !e->recv || e->p != p || p->dead) return MACH_RCV_PORT_DIED;
@@ -1235,7 +1295,7 @@ static int sem_wait(port *s, DWORD ms) {
             if (now >= deadline) break;
             left = (DWORD)(deadline - now);
         }
-        SleepConditionVariableSRW(&s->cv, &L, left, 0);
+        l_sleep(&s->cv, left);
     }
     s->sem_waiters--;
     if (s->dead) return KERN_TERMINATED;
@@ -1294,7 +1354,7 @@ static int64_t lock_request(task *t, const uint64_t *a, xw_resp *r) {
                 if (now >= deadline) return 60;           // ETIMEDOUT
                 if (deadline - now < left) left = (DWORD)(deadline - now);
             }
-            SleepConditionVariableSRW(&flock_cv, &L, left, 0);
+            l_sleep(&flock_cv, left);
         }
     }
     flock_clear(vol, idx, owner, start, end);
@@ -1351,7 +1411,7 @@ static int program_held(const char *path) {   // under L
 static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
     (void)timed_out;
     task *t = param;
-    AcquireSRWLockExclusive(&L);
+    l_lock();
     VLOG("pid %lu exited: destroying its IPC space\n", t->pid);
     if (t->proc) GetExitCodeProcess(t->proc, &t->exit_code);
     t->dead = 1;
@@ -1366,7 +1426,7 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
         // then no launchd service started at all: Safari's SandboxBroker, its History agent)
         if (!newer && !t->execd) crash_note(t->path, t->exit_code);
     }
-    WakeAllConditionVariable(&proc_cv);
+    WakeAllConditionVariable(&proc_cv(t->mac_pid ? t->mac_pid : t->pid / 4));
     WakeAllConditionVariable(&t->pn_cv);
     for (flk **pp = &flocks; *pp; ) {        // its advisory locks go with it
         if ((*pp)->t == t) { flk *k = *pp; *pp = k->next; free(k); } else pp = &(*pp)->next;
@@ -1396,7 +1456,7 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
             LOG("launchd exited: xnuwin-server is the bootstrap server again\n");
         }
     }
-    ReleaseSRWLockExclusive(&L);
+    l_unlock();
 }
 
 // The launchd ports seen as a spawned daemon's bootstrap port, newest last. launchd gives some jobs a port of
@@ -1519,8 +1579,6 @@ static int write_resp(HANDLE h, xw_resp *r, const void *payload, uint32_t len) {
 typedef struct { DWORD pid; uint32_t op; int32_t msgid; uint32_t n; uint64_t ticks; char prog[40]; } statent;
 static statent stats_tab[4096];
 static SRWLOCK stats_lock = SRWLOCK_INIT;
-static int stats_on;
-static FILE *stats_f;
 static void stats_note(DWORD pid, const char *path, uint32_t op, int32_t msgid, uint64_t ticks) {
     uint32_t h = (pid * 2654435761u) ^ (op * 40503u) ^ (uint32_t)msgid * 2246822519u;
     AcquireSRWLockExclusive(&stats_lock);
@@ -1557,7 +1615,7 @@ static DWORD WINAPI stats_main(LPVOID p) {
         for (int i = 0; i < 15 && snap[i].n; i++)
             fprintf(stats_f, "  %7u x  %8.1f ms  pid %lu %-24s op %u%s%.0d\n", snap[i].n, snap[i].ticks * 1000.0 / f.QuadPart,
                 snap[i].pid, snap[i].prog, snap[i].op, snap[i].msgid ? " msg " : "", snap[i].msgid);
-        AcquireSRWLockExclusive(&L);       // and the biggest port tables: a leak shows here
+        l_lock();       // and the biggest port tables: a leak shows here
         int ntasks = 0; task *big[5] = { 0 }; uint32_t used[5] = { 0 };
         for (task *t = tasks; t; t = t->next) {
             if (t->dead) continue;
@@ -1570,7 +1628,7 @@ static DWORD WINAPI stats_main(LPVOID p) {
         }
         fprintf(stats_f, "  %d live tasks, %llu ports made; most rights:", ntasks, (unsigned long long)nports);
         for (int k = 0; k < 5 && big[k]; k++) fprintf(stats_f, " %u pid %lu %s;", used[k], big[k]->pid, strrchr(big[k]->path, '/') ? strrchr(big[k]->path, '/') + 1 : big[k]->path);
-        ReleaseSRWLockExclusive(&L);
+        l_unlock();
         fprintf(stats_f, "\n");
         fflush(stats_f);
     }
@@ -1604,7 +1662,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
             continue;
         }
 
-        AcquireSRWLockExclusive(&L);
+        l_op = q->op; l_pid = pid;
+        l_msg = q->op == OP_MSG && plen >= sizeof(mach_msg_header_t) ? ((mach_msg_header_t *)payload)->msgh_id : 0;
+        l_lock();
         task *t = c->t;
         if (q->op != OP_HELLO && (!t || t->dead)) r.ret = KERN_TERMINATED;
         else switch (cur_op = q->op, cur_pid = t ? t->pid : 0, q->op) {
@@ -1625,8 +1685,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
                     t->special[TASK_BOOTSTRAP_PORT] = old->special[TASK_BOOTSTRAP_PORT];
                     for (int i = 0; i < 3; i++) t->registered[i] = old->registered[i];
                 }
+                WakeAllConditionVariable(&proc_cv(t->mac_pid ? t->mac_pid : t->pid / 4));   // who watched it by its first number
                 t->mac_pid = (DWORD)q->a[1];
-                WakeAllConditionVariable(&proc_cv);                  // an execve's new image: NOTE_EXEC
+                WakeAllConditionVariable(&proc_cv(t->mac_pid));                  // an execve's new image: NOTE_EXEC
             }
             if (q->a[2] >> 32) t->uid = (uint32_t)q->a[2];         // and 1 << 32 | uid
             r.o[0] = insert_right(t, (right){ t->self, PORT_SEND });
@@ -1766,7 +1827,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 }
                 ULONGLONG now = GetTickCount64();
                 if (now >= deadline) { r.ret = 0; break; }
-                SleepConditionVariableSRW(&proc_cv, &L, (DWORD)(deadline - now), 0);
+                l_sleep(&proc_cv(mp), (DWORD)(deadline - now));
             }
             break;
         }
@@ -1998,7 +2059,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             while (!p->head && !p->dead && !t->dead) {
                 ULONGLONG now = GetTickCount64();
                 if (now >= deadline) break;
-                SleepConditionVariableSRW(&p->cv, &L, (DWORD)(deadline - now), 0);
+                l_sleep(&p->cv, (DWORD)(deadline - now));
             }
             e = ent_get(t, name);
             r.ret = !e || !e->recv || e->p != p || p->dead ? MACH_RCV_PORT_DIED : p->head ? 0 : MACH_RCV_TIMED_OUT;
@@ -2010,7 +2071,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 while (!t->pn_n && !t->dead) {
                     DWORD left = INFINITE;
                     if (q->a[1]) { ULONGLONG now = GetTickCount64(); if (now >= deadline) break; left = (DWORD)(deadline - now); }
-                    SleepConditionVariableSRW(&t->pn_cv, &L, left, 0);
+                    l_sleep(&t->pn_cv, left);
                 }
                 if (t->dead) { r.ret = MACH_RCV_PORT_DIED; break; }
                 outlen = t->pn_n * 8;
@@ -2125,7 +2186,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
                        : q->op == OP_PORT_REQUEST_NOTIFY ? (int32_t)q->a[1] : 0;   // which notification
             stats_note(pid, t ? t->path : NULL, q->op, id, (uint64_t)(t1.QuadPart - t0.QuadPart));
         }
-        ReleaseSRWLockExclusive(&L);
+        l_unlock();
 
         free(buf);
         int ok = write_resp(c->pipe, &r, out, outlen);
@@ -2134,9 +2195,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
     }
     DisconnectNamedPipe(c->pipe);
     CloseHandle(c->pipe);
-    AcquireSRWLockExclusive(&L);
+    l_lock();
     nconns--;
-    ReleaseSRWLockExclusive(&L);
+    l_unlock();
     free(c);
     return 0;
 }
@@ -2171,12 +2232,12 @@ static DWORD WINAPI watchdog(LPVOID p) {
     int idle_ms = 0;
     for (;;) {
         Sleep(500);
-        AcquireSRWLockExclusive(&L);
+        l_lock();
         int live = 0;                  // the decoder helper does not count
         DWORD helper = vfs_helper_pid();
         for (task *t = tasks; t; t = t->next) live += !t->dead && (!helper || t->pid != helper);
         if (!helper) live += nconns;
-        ReleaseSRWLockExclusive(&L);
+        l_unlock();
         idle_ms = live ? 0 : idle_ms + 500;
         // with mounts (and the shared region, slow to build again) it waits longer: XNUWIN_SERVER_IDLE seconds
         int limit = !ever_connected ? 15000 : vfs_mounted() ? idle_mounted_ms : 3000;
@@ -2215,7 +2276,10 @@ int main(int argc, char **argv) {
     host_port = port_new(KO_HOST);
     bootstrap_port = lite_bootstrap = port_new(KO_BOOTSTRAP);
     { char v[16] = ""; if (GetEnvironmentVariableA("XNUWIN_SERVER_IDLE", v, sizeof v)) idle_mounted_ms = atoi(v) * 1000; }
-    { char sp[MAX_PATH] = ""; if (GetEnvironmentVariableA("XNUWIN_SERVER_STATS", sp, sizeof sp) && sp[0]) stats_f = fopen(sp, "a"); stats_on = stats_f != NULL; }
+    // Above the programs it serves: a thread that lost its processor to one of them while it held the big lock kept everyone
+    // waiting for a whole time slice (15-20 ms). Its requests take microseconds; its children do not inherit this class.
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    { char sp[MAX_PATH] = ""; if (GetEnvironmentVariableA("XNUWIN_SERVER_STATS", sp, sizeof sp) && sp[0]) stats_f = fopen(sp, "a"); stats_on = stats_f != NULL; if (stats_on) CloseHandle(CreateThread(NULL, 0, l_watch, NULL, 0, NULL)); }
     if (stats_on) CloseHandle(CreateThread(NULL, 0, stats_main, NULL, 0, NULL));
     CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     VLOG("listening on %s\n", name);
@@ -2225,10 +2289,10 @@ int main(int argc, char **argv) {
         if (ok) {
             conn *c = calloc(1, sizeof *c);
             c->pipe = h;
-            AcquireSRWLockExclusive(&L);
+            l_lock();
             nconns++;
             ever_connected = 1;
-            ReleaseSRWLockExclusive(&L);
+            l_unlock();
             CloseHandle(CreateThread(NULL, 0, conn_main, c, 0, NULL));
         } else CloseHandle(h);
         h = make_pipe(name, sa, 0);
