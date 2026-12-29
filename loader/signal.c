@@ -296,7 +296,13 @@ static const char *watch_mapping(uint64_t pc, uint64_t *off) {
     const char *f = bsd_mapping_try(pc, off, &busy);
     return busy ? "(mapping table busy)" : f;
 }
-static void watch_stack(const uint64_t *gf) {
+static int peek(uint64_t at, void *to, size_t n) {
+    SIZE_T got;
+    return ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)at, to, n, &got) && got == n;
+}
+static void watch_stack(uint64_t at) {     // gate_frame: rbp, return address
+    uint64_t gf[2];
+    if (!peek(at, gf, sizeof gf)) return;
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
     uint64_t pc = gf[1], fp = gf[0];
     for (int depth = 0; depth < 40 && pc; depth++) {
@@ -306,10 +312,9 @@ static void watch_stack(const uint64_t *gf) {
         if (f) wout("      %s+0x%llx\n", strrchr(f, '/') ? strrchr(f, '/') + 1 : f, (unsigned long long)off);
         else if (shreg_symbolize(pc, sym, sizeof sym)) wout("      %s\n", sym);
         else wout("      0x%llx\n", (unsigned long long)pc);
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!fp || (fp & 7) || !VirtualQuery((void *)fp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
-        pc = ((volatile uint64_t *)fp)[1];
-        fp = ((volatile uint64_t *)fp)[0];
+        uint64_t f2[2];                    // (the thread may run on, and its stack go, while this reads)
+        if (!fp || (fp & 7) || !peek(fp, f2, sizeof f2)) break;
+        fp = f2[0]; pc = f2[1];
     }
 }
 // a thread outside macOS code: its Windows frames (unwind data of xnuwin.exe and the system DLLs), as module+offset
@@ -324,9 +329,9 @@ static void watch_win_stack(CONTEXT *c) {
         DWORD64 img = 0;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c->Rip, &img, NULL);
         if (!fn) {                                 // a leaf: its return address is on top of the stack
-            MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void *)c->Rsp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
-            c->Rip = *(volatile uint64_t *)c->Rsp; c->Rsp += 8;
+            uint64_t ra;
+            if (!peek(c->Rsp, &ra, 8)) break;
+            c->Rip = ra; c->Rsp += 8;
             continue;
         }
         PVOID hd; DWORD64 ef;
@@ -344,7 +349,7 @@ static void watch_once(HANDLE err, int bt) {
     for (int i = 0; i < nthreads && i < 256; i++) {
         swapblk *b = threads[i];
         if (!b) continue;
-        uint32_t s = b->sys_num;
+        uint32_t s = b->sys_num, word = 0;
         if (s) {
             uint32_t cls = s >> 24, n = s & 0xFFFFFF;
             const char *name = cls == 2 ? bsd_syscall_name((int)n) : cls == 1 ? mach_trap_name((int)n) : NULL;
@@ -355,8 +360,8 @@ static void watch_once(HANDLE err, int bt) {
             if (cls == 1 && n == 47 && (b->sys_args[1] & 2))   // mach_msg2 receiving: on which name
                 wout("    receives on 0x%x\n", (unsigned)((uint64_t)b->a6_trace >> 32));
             if (cls == 2 && (n == 515 || n == 544) && b->sys_args[1])   // ulock_wait(2): the word as it is now
-                wout("    word at 0x%llx is now 0x%x\n", (unsigned long long)b->sys_args[1], *(volatile uint32_t *)b->sys_args[1]);
-            if (bt && b->gate_frame) watch_stack(b->gate_frame);
+                wout("    word at 0x%llx is now 0x%x\n", (unsigned long long)b->sys_args[1], peek(b->sys_args[1], &word, 4) ? word : 0);
+            if (bt && b->gate_frame) watch_stack((uint64_t)(uintptr_t)b->gate_frame);
         } else if (SuspendThread(b->thread) != (DWORD)-1) {
             CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             uint64_t off = 0;
@@ -368,7 +373,7 @@ static void watch_once(HANDLE err, int bt) {
             if (!f && c.Rip && shreg_symbolize(c.Rip, sym, sizeof sym)) {   // in the shared cache: its frames
                 wout("  thread %lu (port 0x%x): running macOS code\n", GetThreadId(b->thread), b->thread_port);
                 uint64_t gf[2] = { c.Rbp, c.Rip };
-                watch_stack(gf);
+                    watch_stack((uint64_t)(uintptr_t)gf);
             } else if (f) wout("  thread %lu (port 0x%x): running %s @file+0x%llx\n", GetThreadId(b->thread), b->thread_port, f,
                         (unsigned long long)off);
             else {                                     // the loader, or Windows: rip as an xnuwin.exe RVA (tools/dev/exesym.sh)
