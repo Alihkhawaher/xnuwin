@@ -247,6 +247,8 @@ static void abort_report(swapblk *b) {
     if (!b || !b->gate_frame || InterlockedExchange(&done, 1)) return;
     extern void xnuwin_backtrace(uint64_t pc, uint64_t fp);
     LOG("abort() in pid %ld thread %lu:\n", (long)xnuwin_pid, GetCurrentThreadId());
+    extern void xnuwin_crash_info(void);
+    xnuwin_crash_info();
     xnuwin_backtrace(b->gate_frame[1], b->gate_frame[0]);
 }
 // XNUWIN_WATCH=<seconds>: every that many seconds, each thread's state: the
