@@ -333,11 +333,28 @@ static uint32_t sys_dev(void) {                          // the system volume's 
     return dev;
 }
 uint32_t vfs_group_dev(void) { return vfs_data_dev(); }
-static uint32_t shown_dev(uint32_t dev) { return dev && dev == sys_dev() ? vfs_group_dev() : dev; }
-static uint64_t shown_ino(uint32_t dev, uint64_t ino) { return dev && dev == sys_dev() && ino > 2 && !(ino >> 32) ? ino | SYS_INO_MARK : ino; }
+// The cryptexes (Safari, the OS's own) are grafts in the Preboot volume on a Mac: files on its device, no mounts of
+// their own. LaunchServices registers no app of theirs otherwise. Their numbers are marked by mount
+#define PREBOOT_DEV 0x1000003u
+#define GRAFT_INO_MARK 0x0eff000000000000ull
+static int is_graft(uint32_t dev) {
+    if (dev >> 24 == 2) for (int i = 0; mt && i < mt->count; i++)
+        if ((uint32_t)mt->m[i].id == (dev & 0xffffff)) return !strncmp(mt->m[i].point, "/System/Cryptexes/", 18);
+    return 0;
+}
+static uint32_t shown_dev(uint32_t dev) { return dev && dev == sys_dev() ? vfs_group_dev() : is_graft(dev) ? PREBOOT_DEV : dev; }
+static uint64_t shown_ino(uint32_t dev, uint64_t ino) {
+    if (ino >> 32) return ino;
+    return dev && dev == sys_dev() ? (ino > 2 ? ino | SYS_INO_MARK : ino) : is_graft(dev) ? ino | GRAFT_INO_MARK | (uint64_t)(dev & 0xffff) << 32 : ino;
+}
 // The path of a file by its number, on any of these devices. 0, or an errno
 int vfs_path_by_id(uint32_t dev, uint64_t id, char *out, size_t n) {
     extern int bsd_data_path_from_id(uint64_t ino, char *out, size_t n);
+    if (dev == PREBOOT_DEV) {
+        if (id == 2) { snprintf(out, n, "/System/Volumes/Preboot"); return 0; }
+        if (id >> 48 != GRAFT_INO_MARK >> 48) return D_ENOENT;
+        return vfs_fsgetpath(0x2000000u + (uint32_t)(id >> 32 & 0xffff), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
+    }
     if (dev != vfs_group_dev() && dev != sys_dev()) { int r = vfs_fsgetpath(dev, id, out, n); return r < 0 ? D_ENOENT : r; }
     if (id == 2) { snprintf(out, n, "/"); return 0; }
     if ((id & SYS_INO_MARK) == SYS_INO_MARK) return vfs_fsgetpath(sys_dev(), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
@@ -617,7 +634,9 @@ uint32_t vfs_root_dev(void) {
 // an IOMedia of that BSD name, major and minor for each: CarbonCore finds a volume's disk by them)
 static void dev_name(uint32_t dev, char *out, size_t n) { snprintf(out, n, "/dev/disk%us%u", dev >> 24, dev & 0xffffff); }
 static void fill_root_statfs(uint8_t *s) { char d[32]; dev_name(vfs_root_dev(), d, sizeof d); fill_statfs(s, "apfs", "/", d, 0x5000, vfs_root_dev()); }
+static void fill_preboot_statfs(uint8_t *s);
 static void fill_mount_statfs(uint8_t *s, const char *point, int mid) {
+    if (!strncmp(point, "/System/Cryptexes/", 18)) { fill_preboot_statfs(s); return; }
     char d[32]; dev_name(0x2000000u + (uint32_t)mid, d, sizeof d);
     fill_statfs(s, "apfs", point, d, 0x1001, 0x2000000u + (uint32_t)mid);
 }
@@ -629,7 +648,6 @@ static void fill_mount_statfs(uint8_t *s, const char *point, int mid) {
 // registers the boot volume, then Preboot by statfs of that path, and aborts when both say one device. Here it
 // is the system volume's empty folder, reported as an empty volume of its own (the registry's disk1s3).
 #define DATA_DEV 0x1000002u
-#define PREBOOT_DEV 0x1000003u
 uint32_t vfs_data_dev(void) { return DATA_DEV; }
 void vfs_fill_data_statfs(uint8_t *s) { fill_statfs(s, "apfs", "/System/Volumes/Data", "/dev/disk1s2", 0x101000, DATA_DEV); }   // MNT_LOCAL | MNT_DONTBROWSE
 static void fill_preboot_statfs(uint8_t *s) { fill_statfs(s, "apfs", "/System/Volumes/Preboot", "/dev/disk1s3", 0x101000, PREBOOT_DEV); }
@@ -726,7 +744,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         if (count < fit) { if (s) vfs_fill_data_statfs(s + 2168 * count); count++; }
         if (count < fit) { if (s) fill_preboot_statfs(s + 2168 * count); count++; }
         for (int i = 0; mt && i < mt->count; i++) {
-            if (!strcmp(mt->m[i].point, "/")) continue;
+            if (!strcmp(mt->m[i].point, "/") || !strncmp(mt->m[i].point, "/System/Cryptexes/", 18)) continue;
             if (count < fit && s) fill_mount_statfs(s + 2168 * count, mt->m[i].point, mt->m[i].id);
             if (count < fit) count++;
         }

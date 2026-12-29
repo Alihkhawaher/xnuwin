@@ -4076,7 +4076,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         const char *path = n == 228 ? "" : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
         const char *name = slash && slash[1] ? slash + 1 : path;
         uint8_t ent[2048];
-        int mountpoint = !strcmp(path, "/");
+        int mountpoint = !strcmp(path, "/") || st.st_ino == 2;   // a volume's root: LaunchServices registers no app on a volume whose root says no
         uint8_t *sf = NULL;
         if (al[2]) {                                       // volume attributes: from the volume's statfs (mounts first)
             sf = calloc(1, 2168);
