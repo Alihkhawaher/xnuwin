@@ -4493,7 +4493,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
                         snprintf(full, sizeof full, "%s/%s", strcmp(fp, "/") ? fp : "", s + 1);
                         fullpath = full;
                     }
-                } else if (s) fullpath = dir;                // / or a name in /
+                } else if (s) { snprintf(full, sizeof full, "%s", dir); fullpath = full; }   // / or a name in /
             } else if (p) {
                 const char *rp = vfs_realpath(mac_abs(p, fl2, sizeof fl2), full, sizeof full);
                 if (rp) fullpath = follow_links(rp, fl2, sizeof fl2);
