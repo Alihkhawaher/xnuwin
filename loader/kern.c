@@ -318,7 +318,9 @@ static DWORD vm_prot_to_win(int p) {
 // vPremultipliedAlphaBlendWithPermute_RGBA8888_CV_avx2 (drawing a layer into a new buffer) then reads its row
 // pointer as pixels (Terminal crashed reading 0x2c002c002c002c) or loops on a row count gone huge (Terminal hung).
 // The WindowServer failures below are the same. Until lazy memory takes no faults, apps (run from an .app bundle:
-// they draw) commit at once; daemons stay lazy for the commit they save.
+// they draw) commit at once; daemons stay lazy for the commit they save. So do the others that draw: extensions
+// (wallpaper, widgets), Quick Look, sips, and iconservicesagent, which crashed in that function at every icon (held after
+// five crashes: no icons, and System Settings waited for it with no window).
 // Which tags: 52 and up (CGImage, CoreGraphics' data and shared memory, dyld, libdispatch, IOSurface, ...). Below
 // that, lazy memory breaks WindowServer (the red zone): with 51 (VM_MEMORY_LAYERKIT, CoreAnimation's)
 // its software compositor reads a NULL (vAlpha_Blend, address 0x88) on every run; with 0-49 (malloc's, untagged,
@@ -328,7 +330,11 @@ static int lazy_tag(uint32_t flags) {
     uint32_t tag = flags >> 24;
     if (tag == VM_MEMORY_STACK || getenv("XNUWIN_EAGER_MEMORY")) return 0;
     static int app = -1;
-    if (app < 0) app = strstr(GetCommandLineA(), ".app/Contents/MacOS/") != NULL && !getenv("XNUWIN_LAZY_TAGS");
+    if (app < 0) {
+        const char *c = GetCommandLineA();
+        app = (strstr(c, ".app/Contents/MacOS/") || strstr(c, ".appex/Contents/MacOS/") || strstr(c, "/iconservicesagent") ||
+               strstr(c, "/usr/bin/sips") || strstr(c, "/usr/bin/qlmanage") || strstr(c, "QuickLook")) && !getenv("XNUWIN_LAZY_TAGS");
+    }
     if (app) return 0;
     const char *only = getenv("XNUWIN_LAZY_TAGS");
     if (only) { int lo = atoi(only), hi = strchr(only, '-') ? atoi(strchr(only, '-') + 1) : lo; return (int)tag >= lo && (int)tag <= hi; }
