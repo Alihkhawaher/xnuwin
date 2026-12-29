@@ -320,7 +320,8 @@ static DWORD vm_prot_to_win(int p) {
 // The WindowServer failures below are the same. Until lazy memory takes no faults, apps (run from an .app bundle:
 // they draw) commit at once; daemons stay lazy for the commit they save. So do the others that draw: extensions
 // (wallpaper, widgets), Quick Look, sips, and iconservicesagent, which crashed in that function at every icon (held after
-// five crashes: no icons, and System Settings waited for it with no window).
+// five crashes: no icons, and System Settings waited for it with no window). And the video decoder's and encoder's
+// services: VCPHEVC, decoding a HEIC picture, crashed at a different place each time.
 // Which tags: 52 and up (CGImage, CoreGraphics' data and shared memory, dyld, libdispatch, IOSurface, ...). Below
 // that, lazy memory breaks WindowServer (the red zone): with 51 (VM_MEMORY_LAYERKIT, CoreAnimation's)
 // its software compositor reads a NULL (vAlpha_Blend, address 0x88) on every run; with 0-49 (malloc's, untagged,
@@ -363,7 +364,8 @@ static int lazy_tag(uint32_t flags) {
     if (app < 0) {
         const char *c = GetCommandLineA();
         app = (strstr(c, ".app/Contents/MacOS/") || strstr(c, ".appex/Contents/MacOS/") || strstr(c, "/iconservicesagent") ||
-               strstr(c, "/usr/bin/sips") || strstr(c, "/usr/bin/qlmanage") || strstr(c, "QuickLook")) && !getenv("XNUWIN_LAZY_TAGS");
+               strstr(c, "/usr/bin/sips") || strstr(c, "/usr/bin/qlmanage") || strstr(c, "QuickLook") ||
+               strstr(c, "/VTDecoderXPCService") || strstr(c, "/VTEncoderXPCService")) && !getenv("XNUWIN_LAZY_TAGS");
     }
     if (app) return 0;
     const char *only = getenv("XNUWIN_LAZY_TAGS");
