@@ -2918,7 +2918,7 @@ static void exec_wait_finish(void *arg) {
 }
 static void exec_wait_and_exit(HANDLE child) {
     const SIZE_T sz = 256 * 1024;
-    uint8_t *stk = VirtualAlloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    uint8_t *stk = place_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!stk) {                        // keep the old image, then
         WaitForSingleObject(child, INFINITE);
         DWORD code = 0; GetExitCodeProcess(child, &code);
@@ -5112,7 +5112,7 @@ static uint8_t *fview_map(HANDLE sec, uint64_t off, uint64_t len, uint64_t want_
     uint64_t soff = off & ~0xFFFFull, vlen = off - soff + len;
     HANDLE d = NULL;
     if (!DuplicateHandle(GetCurrentProcess(), sec, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) return NULL;
-    uint8_t *v = MapViewOfFileEx(d, shared == 2 ? FILE_MAP_WRITE : FILE_MAP_READ, (DWORD)(soff >> 32), (DWORD)soff, (SIZE_T)vlen, (void *)want_base);
+    uint8_t *v = place_map(d, shared == 2 ? FILE_MAP_WRITE : FILE_MAP_READ, soff, (SIZE_T)vlen, (void *)want_base);
     if (!v) { CloseHandle(d); return NULL; }
     AcquireSRWLockExclusive(&fview_lock);
     int i = 0;
@@ -5304,7 +5304,7 @@ int bsd_mmap_file(int64_t fd, uint64_t addr, uint64_t len, int prot, int flags, 
             p = VirtualAlloc((void *)addr, sz, MEM_COMMIT, PAGE_READWRITE);       // inside an earlier reservation
         else if ((p = VirtualAlloc((void *)addr, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
         if (p != (uint8_t *)addr) return D_ENOMEM;
-    } else if ((p = VirtualAlloc(NULL, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
+    } else if ((p = place_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
     if (!p) return D_ENOMEM;
     DWORD old;
     VirtualProtect(p, sz, PAGE_READWRITE, &old);

@@ -7,6 +7,32 @@
 #include "xnuwin.h"
 #include "mem.h"
 
+SRWLOCK place_lk = SRWLOCK_INIT;
+void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot) {
+    AcquireSRWLockShared(&place_lk);
+    void *p = VirtualAlloc(want, size, type, prot);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return p;
+}
+HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg) {
+    AcquireSRWLockShared(&place_lk);
+    HANDLE h = CreateThread(NULL, 64 * 1024, f, arg, 0, NULL);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return h;
+}
+void *place_map(HANDLE sec, DWORD access, uint64_t off, SIZE_T size, void *want) {
+    AcquireSRWLockShared(&place_lk);
+    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, size, want);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return p;
+}
+
 static mregion regs[MEM_MAX_REGIONS];
 static int nregs;
 // A spinlock, not an SRW lock: mem_fault takes it in the exception handler, maybe with macOS's TSD in the TEB, and a

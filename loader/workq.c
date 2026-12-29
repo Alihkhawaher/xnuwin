@@ -276,7 +276,7 @@ static void kick(void) {                 // lock held: wake idle threads, or sta
     for (int w = n < idle ? n : idle; w > 0; w--) WakeConditionVariable(&idle_cv);
     n -= idle + starting;
     while (n-- > 0 && nthreads < MAX_THREADS) {
-        HANDLE h = CreateThread(NULL, 64 * 1024, wq_thread_main, NULL, 0, NULL);
+        HANDLE h = place_thread(wq_thread_main, NULL);
         if (!h) break;
         CloseHandle(h);
         nthreads++; starting++;
@@ -900,11 +900,11 @@ static DWORD WINAPI wq_thread_main(LPVOID unused) {
     swapblk *b = thread_attach(0);       // the server makes its thread port
     b->is_mac_thread = 1;
     if (!b->peb_copy) {                  // as bsdthread_create's threads: a PEB copy to lend
-        b->peb_copy = (uint64_t)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        b->peb_copy = (uint64_t)place_alloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (b->peb_copy) memcpy((void *)b->peb_copy, (void *)teb64()[SLOT_PEB], 0x800);
     }
     uint64_t psz = (preg.pthsize + 0xFFFull) & ~0xFFFull, size = GUARD + STACK_SIZE + psz;
-    uint8_t *base = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    uint8_t *base = place_alloc(NULL, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     if (!base) DIE("workqueue: cannot allocate a thread stack\n");
     mem_track((uint64_t)base, size, MR_ANON);
     DWORD old;

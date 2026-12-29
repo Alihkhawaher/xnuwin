@@ -12,6 +12,7 @@
 // bsd_syscall calls vfs_syscall first. Paths outside mounts go on to bsd.c,
 // rewritten when needed (a symlink out of a mount, or a relative path while
 // the current directory is in a mount: Windows cannot have it as its own).
+#include "mem.h"
 #include "bsd.h"
 
 #define AT_FDCWD (-2)
@@ -397,7 +398,7 @@ static vnode *vn_new(int mid, const xw_vstat *st, HANDLE sec, uint64_t off) {
     vn->refs = 1; vn->mid = mid; vn->ino = st->ino; vn->st = *st; vn->sec = sec; vn->secoff = off;
     if (sec && st->size) {
         uint64_t base = off & ~0xFFFFull;
-        vn->map = MapViewOfFile(sec, FILE_MAP_READ, (DWORD)(base >> 32), (DWORD)base, (SIZE_T)(off - base + st->size));
+        vn->map = place_map(sec, FILE_MAP_READ, base, (SIZE_T)(off - base + st->size), NULL);
         if (vn->map) vn->view = (const uint8_t *)vn->map + (off - base);
     }
     return vn;

@@ -403,7 +403,7 @@ static void big_alloc_log(const char *how, uint64_t size, DWORD prot, int lazy, 
 }
 static void *vm_alloc(void *want, uint64_t size, DWORD prot, int lazy) {
     big_alloc_log("vm_alloc", size, prot, lazy, 0);
-    void *p = VirtualAlloc(want, size, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, lazy ? PAGE_NOACCESS : prot);
+    void *p = place_alloc(want, size, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, lazy ? PAGE_NOACCESS : prot);
     if (p && lazy) mem_track_lazy((uint64_t)p, size, prot);
     else if (p) mem_track((uint64_t)p, size, MR_ANON);    // fork copies it (the pages written: write watch)
     return p;
@@ -479,7 +479,7 @@ static int64_t map_section(HANDLE sec, uint64_t off, uint64_t size, uint64_t *ad
     DWORD access = (prot & VM_PROT_WRITE) ? FILE_MAP_WRITE : FILE_MAP_READ;
     uint64_t in = anywhere ? off & 0xFFFF : 0;             // Windows maps from a multiple of 64 KB: from the one before
     off -= in;
-    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)(size + in), anywhere ? NULL : (void *)*addrp);
+    void *p = place_map(sec, access, off, (SIZE_T)(size + in), anywhere ? NULL : (void *)*addrp);
     if (!p) return KERN_NO_SPACE;
     *addrp = (uint64_t)p + in;
     return KERN_SUCCESS;
@@ -623,7 +623,7 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     }
     big_section("memory made shareable", sz);
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
-    uint8_t *tmp = sec ? MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, (SIZE_T)sz) : NULL;
+    uint8_t *tmp = sec ? place_map(sec, FILE_MAP_WRITE, 0, (SIZE_T)sz, NULL) : NULL;
     if (!tmp) { if (sec) CloseHandle(sec); return NULL; }
     memcpy(tmp, (void *)base, (size_t)sz);
     if (!share && !reuse) { UnmapViewOfFile(tmp); return sec; }   // a writable copy: its own, always
@@ -641,8 +641,10 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         ReleaseSRWLockExclusive(&last_lk);
         return sec;
     }
-    // the swap: free the private memory, map the section in its place (nothing else allocates there
-    // in between in practice: a 64 KB-aligned hole another thread would have to ask for by address)
+    // the swap: free the private memory, map the section in its place. Nothing of xnuwin's allocates in between
+    // (place_lk): another thread's small allocation once took the hole, in coreservicesd, and the desktop never came.
+    // (A heap of Windows' own that grows still can, but that is rare.)
+    AcquireSRWLockExclusive(&place_lk);
     mem_untrack(base);
     int freed = VirtualFree((void *)base, 0, MEM_RELEASE);
     DWORD ferr = freed ? 0 : GetLastError(), merr = 0;
@@ -650,12 +652,14 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         if (freed) merr = GetLastError();
         void *back = VirtualAlloc((void *)base, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);   // put it back
         if (back) { memcpy(back, tmp, (size_t)sz); mem_track(base, sz, MR_ANON); }
+        ReleaseSRWLockExclusive(&place_lk);
         UnmapViewOfFile(tmp); CloseHandle(sec);
         LOG("mach_make_memory_entry_64: cannot turn 0x%llx (0x%llx bytes) into shared memory: %s error %lu%s\n",
             (unsigned long long)base, (unsigned long long)sz, freed ? "mapping" : "freeing", freed ? merr : ferr,
             back ? "" : "; the memory is lost");
         return NULL;
     }
+    ReleaseSRWLockExclusive(&place_lk);
     UnmapViewOfFile(tmp);
     if (prot != PAGE_READWRITE) { DWORD old; VirtualProtect((void *)base, (SIZE_T)sz, prot, &old); }
     shared_add(base, sz, sec);
@@ -736,7 +740,7 @@ static int remap_shared(uint64_t src, uint64_t size, uint64_t *at, int anywhere)
         uint64_t left = 0, off = 0, o;
         HANDLE sec = NULL;
         if (!share_piece(src, &left, &off, &sec) && (!make_shareable(src, 1, 0, &o) || !share_piece(src, &left, &off, &sec))) return 0;
-        void *v = left >= size && !(off & 0xFFFF) ? MapViewOfFile(sec, FILE_MAP_WRITE, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)size) : NULL;
+        void *v = left >= size && !(off & 0xFFFF) ? place_map(sec, FILE_MAP_WRITE, off, (SIZE_T)size, NULL) : NULL;
         if (!v) { CloseHandle(sec); return 0; }
         shared_add_at((uint64_t)(uintptr_t)v, size, sec, off);
         *at = (uint64_t)(uintptr_t)v;
@@ -826,7 +830,7 @@ static int local_vm_remap(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, 
     }
     tmp = malloc((size_t)size);
     memcpy(tmp, (void *)src, (size_t)size);
-    if (flags & 1) dst = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);             // VM_FLAGS_ANYWHERE
+    if (flags & 1) dst = place_alloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);             // VM_FLAGS_ANYWHERE
     else {
         dst = (void *)addr;
         if (!VirtualQuery(dst, &mi, sizeof mi) || mi.State != MEM_COMMIT) dst = VirtualAlloc(dst, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1317,8 +1321,8 @@ static uint64_t *gs_shadow_for_teb(void) {
 }
 
 swapblk *thread_attach(uint32_t thread_port) {
-    swapblk *b = VirtualAlloc(NULL, sizeof(swapblk), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    b->fallback_pthread = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    swapblk *b = place_alloc(NULL, sizeof(swapblk), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    b->fallback_pthread = place_alloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     mem_track((uint64_t)b->fallback_pthread, 0x2000, MR_ANON);   // fork copies it (it can be pthread_self)
     b->mac = b->own_tsd;
     b->own_tsd[0] = (uint64_t)b->fallback_pthread;            // pthread_self
@@ -1326,7 +1330,7 @@ swapblk *thread_attach(uint32_t thread_port) {
     b->own_tsd[SLOT_KEEP_SELF] = (uint64_t)teb64();           // ptr-munge token: any per-thread value works
     if (!thread_port) b->own_tsd[SLOT_PEB] = peb_stand_in();  // main thread (see peb_stand_in)
     else {                                                    // other threads: a copy to lend (swap_to_mac)
-        b->peb_copy = (uint64_t)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        b->peb_copy = (uint64_t)place_alloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (b->peb_copy) memcpy((void *)b->peb_copy, (void *)teb64()[SLOT_PEB], 0x800);
     }
     TlsSetValue(tls_idx, b);
@@ -1464,7 +1468,7 @@ static int64_t bsdthread_create(swapblk *b, uint64_t func, uint64_t arg, uint64_
     // the thread port goes into the new thread's TSD (as XNU's pthread support does):
     // mach_thread_self_offset is relative to the TSD base, i.e. slot __TSD_MACH_THREAD_SELF
     if (preg.tsd_offset) *(uint64_t *)(pthread + preg.tsd_offset + (preg.mach_thread_self_offset ? preg.mach_thread_self_offset : 3 * 8)) = c->kport;
-    HANDLE h = CreateThread(NULL, 64 * 1024, mac_thread_main, c, 0, NULL);
+    HANDLE h = place_thread(mac_thread_main, c);
     if (!h) { free(c); *err = D_ENOMEM; return 0; }
     CloseHandle(h);
     return (int64_t)pthread;
@@ -2169,7 +2173,7 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
 uint64_t peb_stand_in(void) {
     static unsigned char *copy;
     if (!copy) {
-        copy = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        copy = place_alloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         memcpy(copy, (void *)teb64()[SLOT_PEB], 0x800);
         mem_track((uint64_t)copy, 0x1000, MR_ANON);      // fork children get it at the same address
     }
