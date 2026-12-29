@@ -729,6 +729,19 @@ static int remap_shared(uint64_t src, uint64_t size, uint64_t *at, int anywhere)
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         va2 = (remap_va2_t)(void *)GetProcAddress(kb, "VirtualAlloc2"); mv3 = (remap_mv3_t)(void *)GetProcAddress(kb, "MapViewOfFile3");
     }
+    if (anywhere && (size & 0xFFFF) && !((src | size) & 0xFFF)) {
+        // A view must start on a 64 KB boundary, but may be of any number of pages. launchservicesd hands out a read-only
+        // twin of its page (60 KB) so. It was a copy: every program saw the front application's number as it was at the
+        // start, so the one asked to come forward when another quit took it for changed, and stayed behind.
+        uint64_t left = 0, off = 0, o;
+        HANDLE sec = NULL;
+        if (!share_piece(src, &left, &off, &sec) && (!make_shareable(src, 1, 0, &o) || !share_piece(src, &left, &off, &sec))) return 0;
+        void *v = left >= size && !(off & 0xFFFF) ? MapViewOfFile(sec, FILE_MAP_WRITE, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)size) : NULL;
+        if (!v) { CloseHandle(sec); return 0; }
+        shared_add_at((uint64_t)(uintptr_t)v, size, sec, off);
+        *at = (uint64_t)(uintptr_t)v;
+        return 1;
+    }
     uint64_t dst = anywhere ? 0 : *at, total = size;
     if (!va2 || !mv3 || ((src | size | dst) & 0xFFFF)) return 0;
     struct { uint64_t len, off; HANDLE sec; } pc[32];
