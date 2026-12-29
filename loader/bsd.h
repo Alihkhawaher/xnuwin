@@ -83,6 +83,17 @@ int64_t sock_read(fdent *e, void *buf, size_t n, int *err);
 int64_t sock_write(fdent *e, const void *buf, size_t n, int *err);
 void sock_close(fdent *e);
 int sock_ready(fdent *e);              // 1 readable, 2 writable, 4 failed
+typedef struct { uintptr_t s[128]; short want[128]; int n, early; } nap;   // the sockets that may end a nap between two looks
+void nap_add(nap *s, fdent *e, int want);                                // want: 1 readable, 2 writable
+int nap_take(nap *s, int nev, const HANDLE *evs, DWORD ms);              // as sig_wait: -2 a signal
+void nap_poller(nap *s, DWORD ms);                                       // workq.c's poller: no signals, but nap_wake ends it
+void nap_wake(void);
+// A datagram socket that sends to itself: what ends a nap from another thread. ~0: none
+uintptr_t waker_new(void);
+void waker_send(uintptr_t w);
+void waker_drain(uintptr_t w);
+void waker_free(uintptr_t w);
+void nap_add_waker(nap *s, uintptr_t w);
 int sock_nread(fdent *e);              // FIONREAD
 int sock_read_state(fdent *e, int64_t *data, int *eof);   // EVFILT_READ: 1 ready, with bytes (or connections) and EOF
 int bsd_fd_new(int kind, HANDLE h, int flags);   // a new fd, or -1

@@ -3191,6 +3191,7 @@ static int sel_pass(int nfds, const uint32_t *in[3], uint32_t *out[3]) {
     return count;
 }
 
+
 static HANDLE sel_event(int fd) { fdent *e = fd_get(fd); return e && IS_PTY(e) ? pty_read_event(e) : NULL; }
 
 // select/pselect: ms < 0 waits for ever
@@ -3213,6 +3214,7 @@ static int64_t do_select(int nfds, uint32_t *rs, uint32_t *ws, uint32_t *es, int
     HANDLE evs[8]; int nev = 0;                            // ptys being read: their queue events end a wait early
     for (int fd = 0; rs && fd < nfds && nev < 8; fd++) if ((inr[fd / 32] >> (fd % 32)) & 1) { HANDLE h = sel_event(fd); if (h) evs[nev++] = h; }
     ULONGLONG start = GetTickCount64();
+    nap np; np.n = np.early = 0;
     for (;;) {
         memset(o0, 0, sizeof o0); memset(o1, 0, sizeof o1); memset(o2, 0, sizeof o2);
         int c = sel_pass(nfds, in, out);
@@ -3224,7 +3226,12 @@ static int64_t do_select(int nfds, uint32_t *rs, uint32_t *ws, uint32_t *es, int
             if (es) memcpy(es, o2, words * 4);
             return c;
         }
-        if (sig_wait(blk(), nev, evs, left < 10 ? (DWORD)left : 10) == -2) { *err = D_EINTR; return -1; }
+        for (int fd = 0; fd < nfds; fd++) {
+            int want = (rs && (inr[fd / 32] >> (fd % 32) & 1)) | (ws && (inw[fd / 32] >> (fd % 32) & 1)) << 1;
+            fdent *e = want ? fd_get(fd) : NULL;
+            if (e && e->kind == FD_SOCKET) nap_add(&np, e, want);
+        }
+        if (nap_take(&np, nev, evs, left < 10 ? (DWORD)left : 10) == -2) { *err = D_EINTR; return -1; }
     }
 }
 
@@ -3233,6 +3240,7 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
     HANDLE evs[8]; int nev = 0;
     for (uint32_t i = 0; i < n && nev < 8; i++) if (p[i].fd >= 0 && (p[i].events & 0x41)) { HANDLE h = sel_event(p[i].fd); if (h) evs[nev++] = h; }
     ULONGLONG start = GetTickCount64();
+    nap np; np.n = np.early = 0;
     for (;;) {
         int c = 0;
         for (uint32_t i = 0; i < n; i++) {
@@ -3246,6 +3254,7 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
                 if ((p[i].events & 0x104) && (r & 2)) p[i].revents |= p[i].events & 0x104;
                 if (r & 4) p[i].revents |= 0x8;                                      // POLLERR: a failed connect
                 if (p[i].revents) c++;
+                else nap_add(&np, e, ((p[i].events & 0x43) != 0) | ((p[i].events & 0x104) != 0) << 1);
                 continue;
             }
             if ((p[i].events & 0x43) && fd_readable(e)) p[i].revents |= p[i].events & 0x43;   // POLLIN POLLPRI POLLRDNORM
@@ -3254,14 +3263,15 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
         }
         int64_t left = ms < 0 ? 10 : ms - (int64_t)(GetTickCount64() - start);
         if (c || left <= 0) return c;
-        if (sig_wait(blk(), nev, evs, left < 10 ? (DWORD)left : 10) == -2) { *err = D_EINTR; return -1; }
+        if (nap_take(&np, nev, evs, left < 10 ? (DWORD)left : 10) == -2) { *err = D_EINTR; return -1; }
     }
 }
 
 // ---- kqueue ----------------------------------------------------------------------------------
 // A kqueue fd's knotes, checked as select's fds are: on each kevent wait, every 10 ms (a signal ends the wait).
 // Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, EVFILT_TIMER, and
-// EVFILT_VNODE on files and folders (vnwatch.c; libuv's fs.watch). EVFILT_USER here, EVFILT_PROC and EVFILT_SIGNAL are
+// EVFILT_VNODE on files and folders (vnwatch.c; libuv's fs.watch), and EVFILT_USER, which ends a wait at once: with it a
+// thread wakes another (all of Rust's tokio, by mio; without it it slept until its next timer). EVFILT_PROC and EVFILT_SIGNAL are
 // kept and never fire, as before, and so do vnode watches of anything else (securityd's audit pipe monitor). EV_CLEAR fires on a
 // change (not ready -> ready, or a new amount of data); EV_ONESHOT and EV_DISPATCH as XNU. libdispatch's own
 // kevents (kevent_qos on the workq) are workq.c's.
@@ -3282,19 +3292,47 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
 typedef struct {
     uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; uint64_t ext[2];
     int off, armed; int64_t last;            // disabled; EV_CLEAR: fired since it was last not ready, and with what
+    int hit; uint32_t uff;                   // EVFILT_USER: triggered, and its flags
+    LONG moves;                              // ...and how often the fd had been read by then (fd_moves)
     ULONGLONG due, period;                   // EVFILT_TIMER, in ms
     vnw *vw; uint32_t notes;                 // EVFILT_VNODE: its watch (NULL: nothing can happen), what happened of what was asked
 } knote_t;
-struct kqueue_s { SRWLOCK l; LONG refs; int n, cap; knote_t *k; };
+struct kqueue_s { SRWLOCK l; LONG refs; int n, cap; knote_t *k; uintptr_t waker; };   // waker: once it has an EVFILT_USER knote
+#define EVFILT_USER_ (-10)
+// NOTE_TRIGGER and the flags' and, or, copy (as filt_usertouch in XNU)
+static void kn_touch(kqueue_t *q, knote_t *k, uint32_t f) {
+    uint32_t ff = f & 0xFFFFFFu;
+    switch (f >> 30) { case 1: k->uff &= ff; break; case 2: k->uff |= ff; break; case 3: k->uff = ff; break; }
+    if (f & 0x01000000u) { k->hit = 1; waker_send(q->waker); }
+}
 static kqueue_t *kq_get(fdent *e) {
-    if (!e->kq) { e->kq = calloc(1, sizeof(kqueue_t)); e->kq->refs = 1; InitializeSRWLock(&e->kq->l); }
+    if (!e->kq) { e->kq = calloc(1, sizeof(kqueue_t)); e->kq->refs = 1; e->kq->waker = ~(uintptr_t)0; InitializeSRWLock(&e->kq->l); }
     return e->kq;
 }
 void bsd_kq_retain(kqueue_t *q) { if (q) InterlockedIncrement(&q->refs); }
 void bsd_kq_release(kqueue_t *q) {
     if (q && InterlockedDecrement(&q->refs) == 0) {
         for (int i = 0; i < q->n; i++) vnw_free(q->k[i].vw);
+        waker_free(q->waker);
         free(q->k); free(q);
+    }
+}
+
+// How often an fd was read (or a connection taken from it), and how often a write found it full. EV_CLEAR tells of a change,
+// and the scans only look now and then: when a program read all there was and as much came again in between, it looks the same,
+// and the program waited for ever for news of it (tokio's TLS records; a second connection to a listener).
+static volatile LONG moved[MAX_FDS][2];
+LONG fd_moves(int64_t fd, int filter) { return (uint64_t)fd < MAX_FDS ? moved[fd][filter == EVFILT_WRITE_] : 0; }
+static void fd_moved(uint32_t n, int32_t fd, int64_t want, int64_t did, int err) {
+    if (fd < 0 || fd >= MAX_FDS) return;
+    switch (n) {
+    case 3: case 396: case 120: case 411: case 29: case 403: case 27: case 401: case 480: case 30: case 404:   // read, readv, recvfrom, recvmsg, _x, accept
+        InterlockedIncrement(&moved[fd][0]); break;
+    case 4: case 397: case 133: case 413:                  // write, sendto: not all of it went
+        if (err == 35 || (!err && did < want)) InterlockedIncrement(&moved[fd][1]);
+        break;
+    case 121: case 412: case 28: case 402: case 481:       // writev, sendmsg, _x: (how much was to go isn't known here)
+        InterlockedIncrement(&moved[fd][1]); break;
     }
 }
 
@@ -3374,9 +3412,10 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
         }
         if (q->n == q->cap) { q->cap = q->cap ? q->cap * 2 : 8; q->k = realloc(q->k, q->cap * sizeof *q->k); }
         q->n++;
-    } else if (!(in.flags & EV_ADD)) {                     // EV_ENABLE / EV_DISABLE of one that is there
+    } else if (!(in.flags & EV_ADD) || in.filter == EVFILT_USER_) {   // EV_ENABLE / EV_DISABLE of one that is there, or a trigger
         if (in.flags & EV_ENABLE) q->k[i].off = 0;
         if (in.flags & EV_DISABLE) q->k[i].off = 1;
+        if (in.filter == EVFILT_USER_) { q->k[i].udata = in.udata; q->k[i].data = in.data; kn_touch(q, &q->k[i], in.fflags); }
         return 0;
     }
     knote_t *k = &q->k[i];
@@ -3384,6 +3423,11 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
     *k = in;
     k->armed = 1; k->last = -1;
     k->off = (in.flags & EV_DISABLE) != 0;
+    if (in.filter == EVFILT_USER_) {
+        if (q->waker == ~(uintptr_t)0) q->waker = waker_new();
+        k->uff = in.fflags & 0xFFFFFFu;
+        kn_touch(q, k, in.fflags & 0x01000000u);
+    }
     if (in.filter == EVFILT_TIMER_) {                      // data in ms, or NOTE_SECONDS 1 / USECONDS 2 / NSECONDS 4
         uint64_t v = (uint64_t)(in.data < 0 ? 0 : in.data);
         uint64_t ms = in.fflags & 1 ? v * 1000 : in.fflags & 2 ? v / 1000 : in.fflags & 4 ? v / 1000000 : v;
@@ -3406,13 +3450,18 @@ static int kq_scan(kqueue_t *q, uint8_t *ev, int nev, int stride) {
             if (k->off || !k->notes) continue;
             fflags = k->notes;
             if (k->flags & EV_CLEAR) k->notes = 0;         // without it, it stays: the same again next time, as XNU
+        } else if (k->filter == EVFILT_USER_) {
+            if (k->off || !k->hit) continue;
+            fflags = k->uff; data = k->data;
+            if (k->flags & EV_CLEAR) { k->hit = 0; k->uff = 0; }
         } else {
             if (k->off) continue;
             if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
             if (k->filter != EVFILT_TIMER_ && !fd_get((int64_t)k->ident)) { q->k[i--] = q->k[--q->n]; continue; }   // closed: gone, as XNU
+            LONG moves = k->filter == EVFILT_TIMER_ ? 0 : fd_moves((int64_t)k->ident, k->filter);   // (before the look)
             if (!kn_ready(k, &data, &eof)) { k->armed = 1; continue; }
-            if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && data == k->last) continue;
-            k->armed = 0; k->last = data;
+            if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && moves == k->moves && (eof ? ~data : data) == k->last) continue;
+            k->armed = 0; k->last = eof ? ~data : data; k->moves = moves;
         }
         uint8_t *o = ev + (size_t)c * stride;
         memset(o, 0, stride);
@@ -3445,9 +3494,17 @@ static int64_t do_kevent(fdent *e, const uint8_t *ch, int nch, uint8_t *ev, int 
     ReleaseSRWLockExclusive(&q->l);
     if (c || nev <= 0) return c;
     ULONGLONG start = GetTickCount64();
+    nap np; np.n = np.early = 0;
     for (;;) {
         AcquireSRWLockExclusive(&q->l);
+        waker_drain(q->waker);                             // (before the look: a trigger after it wakes the nap)
         c = kq_scan(q, ev, nev, stride);
+        if (!c) nap_add_waker(&np, q->waker);
+        for (int i = 0; !c && i < q->n; i++) {             // (armed: it wasn't ready just now)
+            const knote_t *k = &q->k[i];
+            fdent *t = !k->off && k->armed && (k->filter == EVFILT_READ_ || k->filter == EVFILT_WRITE_) ? fd_get((int64_t)k->ident) : NULL;
+            if (t && t->kind == FD_SOCKET) nap_add(&np, t, k->filter == EVFILT_READ_ ? 1 : 2);
+        }
         ULONGLONG next = ~0ull;                            // the next timer due
         for (int i = 0; i < q->n; i++) if (q->k[i].filter == EVFILT_TIMER_ && !q->k[i].off && q->k[i].due < next) next = q->k[i].due;
         ReleaseSRWLockExclusive(&q->l);
@@ -3457,7 +3514,7 @@ static int64_t do_kevent(fdent *e, const uint8_t *ch, int nch, uint8_t *ev, int 
         if (left <= 0) return 0;
         DWORD step = left < 10 ? (DWORD)left : 10;
         if (next != ~0ull && next > now && next - now < step) step = (DWORD)(next - now);
-        if (sig_wait(blk(), 0, NULL, step) == -2) { *err = D_EINTR; return -1; }
+        if (nap_take(&np, 0, NULL, step) == -2) { *err = D_EINTR; return -1; }
     }
 }
 
@@ -3514,7 +3571,13 @@ static void exe_uuid(const char *path, uint32_t len, uint8_t out[16]) {
 }
 // ---- dispatch ---------------------------------------------------------------------------------
 // Returns 1 if handled; *val/*err as for a Darwin syscall.
+static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
+    int r = bsd_call(n, a1, a2, a3, a4, a5, a6, val, err);
+    fd_moved(n, (int32_t)a1, a3, *val, *err);
+    return r;
+}
+static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
     *val = 0; *err = 0;
     fdent *e;
     char vbuf[LD_PATH];                                    // mounted file systems first: they may rewrite a path argument

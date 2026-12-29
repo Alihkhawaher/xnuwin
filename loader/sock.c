@@ -139,6 +139,56 @@ int sock_ready(fdent *e) {
     return r;
 }
 
+// The nap of select, poll and kevent between two looks: at most ms, and over at once when one of these sockets gets ready
+// (they weren't at the last look), a pty's event comes, or a signal (-2). Without it each piece of a transfer waited out the nap.
+// (A socket can end it with what nobody asked for, a hang-up: then the next nap is a plain one, or this would spin.)
+void nap_add(nap *s, fdent *e, int want) {
+    if (s->n < 128) { s->s[s->n] = sk(e); s->want[s->n++] = (short)((want & 1 ? POLLRDNORM : 0) | (want & 2 ? POLLWRNORM : 0)); }
+}
+int nap_take(nap *s, int nev, const HANDLE *evs, DWORD ms) {
+    WSAPOLLFD p[128];
+    int n = s->n;
+    s->n = 0;
+    if (!n || nev || s->early || !ms) { s->early = 0; return sig_wait(blk(), nev, evs, ms); }
+    for (int i = 0; i < n; i++) p[i] = (WSAPOLLFD){ s->s[i], s->want[i], 0 };
+    int r = WSAPoll(p, (ULONG)n, (INT)ms);
+    if (r < 0) return sig_wait(blk(), 0, NULL, ms);
+    s->early = r > 0;
+    return sig_wait(blk(), 0, NULL, 0);
+}
+
+uintptr_t waker_new(void) {
+    wsa_init();
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; int al = sizeof a; u_long nb = 1;
+    SOCKET w = WSASocketW(AF_INET, SOCK_DGRAM, 0, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    if (w != INVALID_SOCKET && (bind(w, (struct sockaddr *)&a, al) || getsockname(w, (struct sockaddr *)&a, &al) ||
+                                connect(w, (struct sockaddr *)&a, al) || ioctlsocket(w, FIONBIO, &nb))) { closesocket(w); w = INVALID_SOCKET; }
+    return (uintptr_t)w;
+}
+void waker_send(uintptr_t w) { if (w != ~(uintptr_t)0) send((SOCKET)w, "", 1, 0); }
+void waker_drain(uintptr_t w) { char c[16]; if (w != ~(uintptr_t)0) while (recv((SOCKET)w, c, sizeof c, 0) > 0) {} }
+void waker_free(uintptr_t w) { if (w != ~(uintptr_t)0) closesocket((SOCKET)w); }
+void nap_add_waker(nap *s, uintptr_t w) { if (w != ~(uintptr_t)0 && s->n < 128) { s->s[s->n] = w; s->want[s->n++] = POLLRDNORM; } }
+
+// The same for the workqueue's poller (its lock not held); a new knote wakes it.
+static SOCKET waker = INVALID_SOCKET; static DWORD waker_of;   // the process that made it: a fork child makes its own
+void nap_poller(nap *s, DWORD ms) {
+    WSAPOLLFD p[129];
+    int n = s->n;
+    s->n = 0;
+    if (waker_of != GetCurrentProcessId()) {
+        waker = (SOCKET)waker_new(); waker_of = GetCurrentProcessId();
+    }
+    if (s->early || waker == INVALID_SOCKET) { s->early = 0; Sleep(ms); return; }
+    for (int i = 0; i < n; i++) p[i] = (WSAPOLLFD){ s->s[i], s->want[i], 0 };
+    p[n] = (WSAPOLLFD){ waker, POLLRDNORM, 0 };
+    int r = WSAPoll(p, (ULONG)n + 1, (INT)ms);
+    if (r < 0) { Sleep(ms); return; }
+    if (p[n].revents) { waker_drain(waker); r--; }
+    s->early = r > 0;
+}
+void nap_wake(void) { if (waker_of == GetCurrentProcessId() && waker != INVALID_SOCKET) send(waker, "", 1, 0); }
+
 // Waits until the socket is readable (want 1) or writable (2), or fails: 0, or EINTR / ETIMEDOUT / EAGAIN
 static int sock_wait(fdent *e, int want, uint32_t timeout_ms) {
     ULONGLONG start = GetTickCount64();

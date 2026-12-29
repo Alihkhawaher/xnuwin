@@ -24,6 +24,7 @@
 
 #include "xnuwin.h"
 #include "mem.h"
+#include "bsd.h"
 #include "../common/proto.h"
 
 #define D_ENOENT 2
@@ -162,7 +163,7 @@ typedef struct knote {
     int defer_del;                       // KN_DEFERDELETE: a delivered oneshot EV_DISPATCH2 knote, or a delete answered
                                          // EINPROGRESS: kept until deleted with EV_ENABLE, or re-enabled (then del_ev)
     int del_ev;                          // deliver one last event with EV_DELETE (the deferred delete's end), then free
-    int64_t fdata, flast; int feof, farmed;   // EVFILT_READ/WRITE/SOCK: what fired; EV_CLEAR: last delivered, not ready since
+    int64_t fdata, flast; LONG fmoves; int feof, farmed;   // EVFILT_READ/WRITE/SOCK: what fired; EV_CLEAR: last delivered, not ready since
     struct vnw *vw; uint32_t vnotes;     // EVFILT_VNODE: its watch (NULL: nothing can happen to it), what happened of what was asked
     uint32_t sdelivered;                 // EVFILT_SOCK: level-triggered notes delivered once already (XNU's kn_hook32)
 } knote;
@@ -532,10 +533,17 @@ static DWORD WINAPI proc_watch(LPVOID param) {
 // ready ones active. EV_CLEAR fires on a change: ready after not, or a new amount of data, or EOF.
 int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof);
 int sock_ev(int64_t fd, uint32_t *notes, int64_t *data, int *eof);
+LONG fd_moves(int64_t fd, int filter);       // bsd.c: how often it was read, or found full
 static CONDITION_VARIABLE fd_cv = CONDITION_VARIABLE_INIT;
 static DWORD fd_owner;                   // the process whose poller runs (a fork child starts its own)
+static void nap_fd(nap *s, knote *k, int want) {
+    fdent *e = bsd_fd((int64_t)k->kev.ident);
+    if (e && e->kind == FD_SOCKET) nap_add(s, e, want);
+}
 static DWORD WINAPI fd_main(LPVOID unused) {
     (void)unused;
+    static nap np;
+    np.n = np.early = 0;
     AcquireSRWLockExclusive(&lock);
     for (;;) {
         int any = 0, fired = 0;
@@ -547,6 +555,7 @@ static DWORD WINAPI fd_main(LPVOID unused) {
             if (k->kev.filter == EVFILT_SOCK) {          // the asked-for notes that hold, each level one once
                 uint32_t notes;
                 if (sock_ev((int64_t)k->kev.ident, &notes, &data, &eof) < 0) continue;
+                if (!data) nap_fd(&np, k, 2);        // still connecting
                 uint32_t fire = notes & k->kev.fflags;
                 if (!(fire & ~(k->sdelivered & SOCK_LEVEL_NOTES)) && !(eof && !(k->sdelivered & 0x80000000u))) continue;
                 k->ufflags = fire; k->fdata = data; k->feof = eof;
@@ -554,14 +563,18 @@ static DWORD WINAPI fd_main(LPVOID unused) {
                 fired = 1;
                 continue;
             }
-            if (bsd_fd_event((int64_t)k->kev.ident, k->kev.filter, &data, &eof) <= 0) { k->farmed = 1; continue; }
-            if ((k->kev.flags & EV_CLEAR) && !k->farmed && data == k->flast && !eof) continue;
-            k->farmed = 0; k->flast = data; k->fdata = data; k->feof = eof;
+            LONG moves = fd_moves((int64_t)k->kev.ident, k->kev.filter);
+            if (bsd_fd_event((int64_t)k->kev.ident, k->kev.filter, &data, &eof) <= 0) { k->farmed = 1; nap_fd(&np, k, k->kev.filter == EVFILT_READ ? 1 : 2); continue; }
+            if ((k->kev.flags & EV_CLEAR) && !k->farmed && data == k->flast && moves == k->fmoves && !eof) continue;
+            k->farmed = 0; k->flast = data; k->fmoves = moves; k->fdata = data; k->feof = eof;
             k->active = 1; kn_upd(k);
             fired = 1;
         }
-        if (fired) kick();
-        SleepConditionVariableSRW(&fd_cv, &lock, any ? 10 : INFINITE, 0);
+        if (fired) { kick(); np.early = 0; }
+        if (!any) { np.n = 0; SleepConditionVariableSRW(&fd_cv, &lock, INFINITE, 0); continue; }
+        ReleaseSRWLockExclusive(&lock);              // until 10 ms went by, a socket got ready, or a knote was added
+        nap_poller(&np, 10);
+        AcquireSRWLockExclusive(&lock);
     }
 }
 static void fd_arm(knote *k) {           // lock held: added, or enabled again
@@ -571,6 +584,7 @@ static void fd_arm(knote *k) {           // lock held: added, or enabled again
         if (h) { CloseHandle(h); fd_owner = GetCurrentProcessId(); }
     }
     WakeConditionVariable(&fd_cv);
+    nap_wake();
 }
 
 // ---- files: EVFILT_VNODE ------------------------------------------------------------------
