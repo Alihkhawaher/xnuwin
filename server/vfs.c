@@ -182,7 +182,7 @@ static int64_t helper_decode(int alg, const uint8_t *src, uint32_t sl, uint8_t *
 
 // ---- decmpfs -------------------------------------------------------------------------------
 // com.apple.decmpfs: "fpmc", u32 type, u64 size, then (inline types) the data.
-// Types: 1 raw inline; 3/4 zlib; 7/8 LZVN; 11/12 LZFSE; 13/14 LZBITMAP (odd:
+// Types: 1 raw inline; 3/4 zlib; 7/8 LZVN; 9/10 raw, a marker byte (0xCC) first; 11/12 LZFSE; 13/14 LZBITMAP (odd:
 // inline, even: in com.apple.ResourceFork, in 64 KB blocks).
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint32_t rd32be(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -190,6 +190,11 @@ static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v;
 
 static int block_decode(uint32_t type, const uint8_t *src, uint32_t sl, uint8_t *dst, uint32_t want) {
     if (!sl) return want ? -1 : 0;
+    if (type == 9 || type == 10) {                           // small files macOS could not make smaller
+        if (sl < want) return -1;
+        memcpy(dst, src + (sl > want), want);
+        return 0;
+    }
     int zlib = type == 3 || type == 4, lzvn = type == 7 || type == 8;
     int raw = zlib ? (src[0] & 0x0F) == 0x0F : src[0] == (lzvn ? 0x06 : 0xFF);
     if (raw) { if (sl - 1 < want) return -1; memcpy(dst, src + 1, want); return 0; }
@@ -248,6 +253,8 @@ static int file_contents(mnt *m, const apfs_inode *n, uint8_t *dst, uint64_t siz
     }
     rc = 0;
 out:
+    if (rc) LOG("file %llu can't be decoded: compression type %u, %llu bytes, header %llu, fork %llu\n",
+                    (unsigned long long)n->id, h ? type : 0, (unsigned long long)size, (unsigned long long)(h ? hl : 0), (unsigned long long)fl);
     free(h); free(fork);
     return rc;
 }
