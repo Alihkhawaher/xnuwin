@@ -997,7 +997,7 @@ static int ntfs_readlink(const char *wp, char *buf, size_t n, int64_t *len) {
                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(w);
     if (h == INVALID_HANDLE_VALUE) return -1;
-    static __declspec(thread) uint8_t rb[16384];
+    static _Thread_local uint8_t rb[16384];
     DWORD got = 0;
     BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, rb, sizeof rb, &got, NULL);
     CloseHandle(h);
