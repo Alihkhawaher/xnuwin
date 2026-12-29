@@ -1,6 +1,7 @@
 # File watching, inside macOS, with the Ruby it comes with: /usr/bin/ruby filewatch.rb
 # Two parts: a kqueue with EVFILT_VNODE (what node's fs.watch on a file and tail -f use), and an FSEventStream (what
 # watchman, Vite and node's fs.watch on a folder use: it needs fseventsd and /dev/fsevents). One line per change made.
+$stdout.sync = true
 require 'fiddle'
 require 'fileutils'
 C = Fiddle.dlopen(nil)

@@ -365,6 +365,13 @@ static void win_path(const char *p, char *out, size_t n) {
     if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
+    } else if (!strncmp(p, "/.fseventsd", 11) && (!p[11] || p[11] == '/')) {
+        // The Data volume's own (no firmlink leads to it): / has none. fseventsd finds one on another device than /'s, and
+        // starts no log for / at all: nobody heard of a change, and FSEventStreamStart waited 10 s and failed. Without it,
+        // it keeps /'s in /private/var/db/fseventsd, as on a Mac.
+        snprintf(out, n, "%s\\.not-in-root%s", root, p);
+        for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+        return;
     }
     if (p[0] == '/' && shim_links_root()) p = mid_links(p, m, sizeof m);
     if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
