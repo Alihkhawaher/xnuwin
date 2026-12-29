@@ -1895,7 +1895,7 @@ static int sysctl_cpu(const char *name, void *old, size_t *oldlenp, int *r) {
     }
     if (!strcmp(name, "machdep.cpu.core_count") || !strcmp(name, "machdep.cpu.thread_count")) {
         SYSTEM_INFO si; GetSystemInfo(&si);
-        *r = sysctl_int(old, oldlenp, si.dwNumberOfProcessors, 4);
+        *r = sysctl_int(old, oldlenp, mac_ncpu(), 4);
         return 1;
     }
     return 0;
@@ -1971,7 +1971,7 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     if (!strcmp(name, "hw.model")) return sysctl_str(old, oldlenp, "iMac20,1");
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") || !strcmp(name, "hw.logicalcpu") ||
         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.logicalcpu_max") || !strcmp(name, "hw.physicalcpu_max"))
-        return sysctl_int(old, oldlenp, si.dwNumberOfProcessors, 4);
+        return sysctl_int(old, oldlenp, mac_ncpu(), 4);
     if (!strcmp(name, "hw.pagesize") || !strcmp(name, "vm.pagesize")) return sysctl_int(old, oldlenp, 4096, *oldlenp >= 8 ? 8 : 4);
     if (!strcmp(name, "hw.memsize")) return sysctl_int(old, oldlenp, (int64_t)ms.ullTotalPhys, 8);
     if (!strcmp(name, "kern.argmax")) return sysctl_int(old, oldlenp, 1048576, 4);
