@@ -304,13 +304,19 @@ static const char *my_string(void *r, u32 what) { bctx *c = of(r); if (what == 0
 static const char *my_stringi(void *r, u32 what, u32 i) { bctx *c = of(r); if (what == 0x1F03 && i < (u32)c->next_ && c->core >= 0x3200) return c->extv[i]; return stringi_stub(r, what, i); }
 static void my_int(void *r, u32 what, int *v) { bctx *c = of(r); int core = c->core >= 0x3200; if (core && v && what == 0x821B) *v = 4; else if (core && v && what == 0x821C) *v = 1; else if (core && v && what == 0x821D) *v = c->next_; else int_stub(r, what, v); }
 
+// The samples a program asked for, by pixel format: the GPU does them. Apple's context is made without, or its blit writes each
+// pixel once a sample (1120x660 in a core profile: 25 ms a frame).
+static struct { void *pf; int n; } wanted[64]; static int nwanted;
+static int samples_of(void *pf) { for (int i = 0; i < 64; i++) if (wanted[i].pf == pf) return wanted[i].n; return 0; }
+static void samples_set(void *pf, int n) { int i = 0; os_unfair_lock_lock(&lk); while (i < 64 && wanted[i].pf != pf) i++; if (i == 64) i = nwanted++ & 63; wanted[i].n = n; wanted[i].pf = pf; os_unfair_lock_unlock(&lk); }
+
 static bctx *find(void *cgl) { for (bctx *c = all; c; c = c->next) if (c->cgl == cgl) return c; return 0; }
 static void attach(void *pf, void *share, char *cgl) {
     if (!windows_open()) return;
     bctx *c = calloc(1, sizeof *c); int v;
     c->cgl = cgl; c->rend = *(void **)cgl; memcpy(c->sw, cgl, TABLE);
 #define ASK(k) (v = 0, CGLDescribePixelFormat(pf, 0, k, &v), v)
-    c->dbl = ASK(5); c->samples = ASK(55) ? ASK(56) : 0; c->core = ASK(99);
+    c->dbl = ASK(5); c->samples = samples_of(pf); if (!c->samples && ASK(55)) c->samples = ASK(56); c->core = ASK(99);
     c->share = share ? find(share) : 0;
     c->ring = mmap(0, (WORDS + 64) * 8, 3, 0x1002, -1, 0); GetProc = (void *)hc(2, hc(1, (u64)"kernel32.dll", 0), (u64)"GetProcAddress");
     c->event = (void *)win(CreateEventA, 0, 0, 0, 0, 0, 0);
@@ -341,16 +347,17 @@ static int my_create(void *pf, void *share, void **out) { int e = CGLCreateConte
 static int my_destroy(void *c) { if (c && CGLGetContextRetainCount(c) == 1) detach(c); return CGLDestroyContext(c); }
 static void my_release(void *c) { if (c && CGLGetContextRetainCount(c) == 1) detach(c); CGLReleaseContext(c); }
 static int my_choose(const int *a, void **pf, int *n) {    // Apple's software renderer is no "accelerated" one, but a program that wants one gets the GPU here
-    int b[128], k = 0; if (!on()) return CGLChoosePixelFormat(a, pf, n);
+    int b[128], k = 0, many = 0; if (!on()) return CGLChoosePixelFormat(a, pf, n);
     for (int i = 0; a && a[i] && k < 126; i++) {
         int t = a[i], val = t == 8 || t == 11 || t == 12 || t == 13 || t == 14 || t == 55 || t == 56 || t == 70 || t == 84 || t == 99 || t == 128 || t == 7;
         if (t == 73 || t == 72 || t == 97) continue;       // accelerated, no recovery, accelerated compute
         if (t == 70 || t == 84) { i++; continue; }         // one renderer, one display
+        if (t == 55 || t == 56) { if (t == 56) many = a[i + 1]; i++; continue; }
         b[k++] = t; if (val) b[k++] = a[++i];
     }
-    b[k] = 0; int e = CGLChoosePixelFormat(b, pf, n); SAY("pixel format: %d attributes, error %d, %p\n", k, e, pf ? *pf : 0); return e;
+    b[k] = 0; int e = CGLChoosePixelFormat(b, pf, n); SAY("pixel format: %d attributes, %d samples, error %d, %p\n", k, many, e, pf ? *pf : 0); if (!e && pf && *pf) samples_set(*pf, many > 8 ? 8 : many); return e;
 }
-static int my_describe(void *pf, int s, int k, int *v) { int e = CGLDescribePixelFormat(pf, s, k, v); if (!e && on() && k == 73) *v = 1; return e; }
+static int my_describe(void *pf, int s, int k, int *v) { int e = CGLDescribePixelFormat(pf, s, k, v); if (!e && on()) { int n = samples_of(pf); if (k == 73) *v = 1; else if (n && k == 55) *v = 1; else if (n && k == 56) *v = n; } return e; }
 static int my_renderer(void *ri, int n, int k, int *v) {
     int e = CGLDescribeRenderer(ri, n, k, v); if (e || !on()) return e;
     if (k == 73) *v = 1; else if (k == 120 || k == 121) *v = 0x7fffffff; else if (k == 131 || k == 132) *v = 8192; return e; }      // accelerated, its memory
