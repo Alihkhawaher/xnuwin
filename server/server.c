@@ -201,10 +201,9 @@ static SRWLOCK L = SRWLOCK_INIT;   // the big lock
 // waits meanwhile, and a sound's cycle is only 10.7 ms: holds of 20-120 ms were gaps in every sound.
 static int stats_on;
 static FILE *stats_f;
-static uint32_t cur_op; static unsigned long cur_pid;   // -v: the request being served (port_kill's log says who)
-static __declspec(thread) int64_t l_since;
-static __declspec(thread) uint32_t l_op; static __declspec(thread) unsigned long l_pid;
-static __declspec(thread) int32_t l_msg;
+static _Thread_local int64_t l_since;
+static _Thread_local uint32_t l_op; static _Thread_local unsigned long l_pid;
+static _Thread_local int32_t l_msg;
 static int64_t l_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static void l_held(void) {
     static int64_t f; if (!f) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); f = q.QuadPart; }
@@ -225,7 +224,7 @@ static DWORD WINAPI l_watch(LPVOID p) {
         if (!id || from == seen || (l_now() - from) * 1000 / f.QuadPart < 4) continue;
         HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, (DWORD)id);
         if (!h) continue;
-        DWORD64 pcs[16]; int n = 0; __declspec(align(16)) CONTEXT c; c.ContextFlags = CONTEXT_FULL;
+        DWORD64 pcs[16]; int n = 0; __attribute__((aligned(16))) CONTEXT c; c.ContextFlags = CONTEXT_FULL;
         if (SuspendThread(h) != (DWORD)-1) {
             if (l_holder == id && l_from == from && GetThreadContext(h, &c))
                 while (n < 16 && c.Rip) {
