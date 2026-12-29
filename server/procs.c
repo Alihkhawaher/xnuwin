@@ -231,16 +231,28 @@ static int job_stopped(DWORD mac_pid) {                // Ctrl-Z, SIGSTOP: the 4
 }
 static int thread_measure(port *p, int flavor, int32_t *out, uint32_t *cnt) {
     if (flavor != 3 && flavor != 10) return KERN_INVALID_ARGUMENT;
-    if (!p->tid || !p->ko_task || p->ko_task->dead) return KERN_TERMINATED;
-    const wp_thread *w = wp_find_thread(wp_find(proc_picture(), p->ko_task->pid), p->tid);
-    if (!w) return KERN_TERMINATED;    // it ended, or began since the picture
+    // A thread made a moment ago may not be in the picture yet, nor have told its number (its port is made first): new, not ended.
+    // Apple's H.264 decoder asks about each thread it has just made, and gives up without an answer.
+    wp_thread fresh = { .state = 2, .prio = 8, .base_prio = 8 };
+    if (p->ko_task ? !p->tid || p->ko_task->dead : p->ko != KO_THREAD) return KERN_TERMINATED;
+    const wp_thread *w = p->ko_task ? wp_find_thread(wp_find(proc_picture(), p->ko_task->pid), p->tid) : &fresh;
+    if (!w) {
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, p->tid);
+        FILETIME c, e, k, u; DWORD code = 0;
+        int alive = h && GetProcessIdOfThread(h) == p->ko_task->pid && GetExitCodeThread(h, &code) && code == STILL_ACTIVE && GetThreadTimes(h, &c, &e, &k, &u);
+        if (h) CloseHandle(h);
+        if (!alive) return KERN_TERMINATED;
+        fresh.created = (uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime; fresh.kernel = (uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime;
+        fresh.user = (uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime;
+        w = &fresh;
+    }
     if (flavor == 3) {                 // THREAD_BASIC_INFO: user, system time, cpu usage, policy, state, flags, suspends, sleep
         put_time(out, w->user); put_time(out + 2, w->kernel);
         // the usage (of 1000): over the thread's life, as Linux's ps has it (macOS: over its last seconds)
         out[4] = (int32_t)wp_share(w->user + w->kernel, w->created, 1000);
         out[5] = 1;                    // POLICY_TIMESHARE
         int waits = w->state == 5 || w->state == 6;
-        out[6] = job_stopped(MACPID(p->ko_task)) ? 2 : !waits ? 1 : w->reason == 5 || w->reason == 12 ? 2 : 3;   // running (or ready), stopped (Suspended), waiting
+        out[6] = p->ko_task && job_stopped(MACPID(p->ko_task)) ? 2 : !waits ? 1 : w->reason == 5 || w->reason == 12 ? 2 : 3;   // running (or ready), stopped (Suspended), waiting
         out[8] = out[6] == 2;
         out[9] = out[6] == 3 ? (int32_t)wp_wait_seconds(w) : 0;
         *cnt = 10;
