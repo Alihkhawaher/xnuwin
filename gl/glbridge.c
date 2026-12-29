@@ -8,12 +8,12 @@
 // memory that may change afterwards, wait.
 //
 // The program's window: the driver draws into a framebuffer object that stands for framebuffer 0. The swap reads it back and
-// draws it into Apple's own software context, which goes on presenting it as before.
+// puts it into Apple's own software context, which goes on presenting it as before.
 //   XNUWIN_GL=0     off      XNUWIN_GL_LOG=1      what it does, and frame times, on stderr
 typedef unsigned long long u64; typedef unsigned int u32; typedef unsigned long size_t;
 #define MS __attribute__((ms_abi))
 extern long (*const volatile no_syscall)(long, ...);
-void *dlsym(void *, const char *); void *dlopen(const char *, int); char *getenv(const char *); int unsetenv(const char *); int dprintf(int, const char *, ...);
+void *dlsym(void *, const char *); void *dlopen(const char *, int); char *getenv(const char *); int unsetenv(const char *); int dprintf(int, const char *, ...), snprintf(char *, size_t, const char *, ...);
 void *mmap(void *, size_t, int, int, int, long); int munmap(void *, size_t); void *calloc(size_t, size_t); void free(void *);
 int strcmp(const char *, const char *); char *strchr(const char *, int); void *memcpy(void *, const void *, size_t); u64 mach_absolute_time(void);
 void os_unfair_lock_lock(void *); void os_unfair_lock_unlock(void *); const char *getprogname(void);
@@ -30,7 +30,7 @@ static int log_on; static unsigned mine;
 // ---- Windows' functions
 #define KERNEL(X) X(CreateThread, void *, (void *, size_t, void *, void *, u32, u32 *)) X(CreateEventA, void *, (void *, int, int, void *)) \
     X(SetEvent, int, (void *)) X(WaitForSingleObject, u32, (void *, u32)) X(CloseHandle, int, (void *)) X(GetLastError, u32, (void)) X(Sleep, void, (u32)) \
-    X(SetThreadPriority, int, (void *, int)) X(GetCurrentThread, void *, (void))
+    X(SetThreadPriority, int, (void *, int)) X(GetCurrentThread, void *, (void)) X(QueryPerformanceCounter, int, (long long *))
 #define USER(X) X(CreateWindowExA, void *, (u32, const char *, const char *, u32, int, int, int, int, void *, void *, void *, void *)) X(DestroyWindow, int, (void *)) \
     X(GetDC, void *, (void *)) X(ReleaseDC, int, (void *, void *)) X(PeekMessageA, int, (void *, void *, u32, u32, u32)) X(DispatchMessageA, long long, (void *)) \
     X(MsgWaitForMultipleObjects, u32, (u32, void **, int, u32, u32))
@@ -65,7 +65,7 @@ typedef struct bctx {
     void *sw[TABLE / 8];                                   // Apple's software context's table
     void *event, *thread, *hwnd, *dc, *rc; volatile int state;      // 1: ready, -1: failed, 2: end
     u32 fbo, col, dep, rfbo, rcol; int fw, fh, dfb, rfb, fails; // framebuffer 0, on the Windows side
-    int width, height, vw, vh, seen; void *pix; size_t pixn; u64 frames, t0, tread, tshow, tlast;
+    int width, height, vw, vh, sww, swh; u32 swtex, swfbo; void *swpix, *swsub, *swblit; char version[100], *exts; const char *extv[512]; int next_; void *pix; size_t pixn; u64 frames, lasterr, qdraw, qread, qall, tbound, tdraw, t0, tread, tshow, tlast;
 } bctx;
 static bctx *all, *last; static unsigned lk;
 static bctx *of(void *rend) { bctx *c = last; if (c && c->rend == rend) return c; c = all; while (c && c->rend != rend) c = c->next; if (c) last = c; return c; }
@@ -104,7 +104,7 @@ __asm__(".text\n.globl _winvoke\n_winvoke:\n  pushq %rbp\n  movq %rsp, %rbp\n  s
         "2:  movq 0(%r11), %rcx\n  movq 8(%r11), %rdx\n  movq 16(%r11), %r8\n  movq 24(%r11), %r9\n"
         "  movq %rcx, %xmm0\n  movq %rdx, %xmm1\n  movq %r8, %xmm2\n  movq %r9, %xmm3\n  callq *%r10\n  leave\n  retq\n");
 typedef u64 (*own)(bctx *, u64 *);
-static void *fn[NSTUBS + 8]; static own ow[NSTUBS + 8]; static volatile int fn_ready;
+static void *fn[NSTUBS + 8]; static own ow[NSTUBS + 8]; static volatile int fn_ready; static u32 calls[NSTUBS + 8]; static u64 qcalls[NSTUBS + 8];      // counted for the log, with their time
 
 #define G(X) X(BindFramebuffer, void, (u32, u32)) X(GenFramebuffers, void, (int, u32 *)) X(GenRenderbuffers, void, (int, u32 *)) X(BindRenderbuffer, void, (u32, u32)) \
     X(RenderbufferStorageMultisample, void, (u32, int, u32, int, int)) X(FramebufferRenderbuffer, void, (u32, u32, u32, u32)) X(DrawBuffer, void, (u32)) X(ReadBuffer, void, (u32)) \
@@ -160,18 +160,21 @@ static u64 o_getatt(bctx *c, u64 *a) { u32 t = (u32)a[0], x = (u32)a[1]; int b =
 static u64 o_store(bctx *c, u64 *a) { (void)c; if ((u32)a[0] != 0x85B2) gPixelStorei((u32)a[0], (int)a[1]); return 0; }       // GL_UNPACK_CLIENT_STORAGE_APPLE: a hint
 static u64 o_none(bctx *c, u64 *a) { (void)c; (void)a; return 0; }
 static u64 o_present(bctx *c, u64 *a) {                    // (memory, w, h): framebuffer 0's picture, bottom row first
-    int al, rl, sr, sp, pb; surface(c, (int)a[1], (int)a[2]);
+    long long qs = 0; if (a[3]) QueryPerformanceCounter(&qs);
+    int al, rl, sr, sp, pb; u32 before = a[3] ? gGetError() : 0; surface(c, (int)a[1], (int)a[2]);       // the log's: an error of the program's own, or of what follows
     gGetIntegerv(0x0D05, &al); gGetIntegerv(0x0D02, &rl); gGetIntegerv(0x0D03, &sr); gGetIntegerv(0x0D04, &sp); gGetIntegerv(0x88ED, &pb);
     if (pb) gBindBuffer(0x88EB, 0);
     gPixelStorei(0x0D05, 4); gPixelStorei(0x0D02, 0); gPixelStorei(0x0D03, 0); gPixelStorei(0x0D04, 0);
-    int sc = gIsEnabled(0x0C11);
+    int sc = gIsEnabled(0x0C11); long long q0 = 0, q1 = 0, q2 = 0; if (a[3]) { QueryPerformanceCounter(&q0); gFinish(); QueryPerformanceCounter(&q1); }
     if (c->samples) { if (sc) gDisable(0x0C11); gBindFramebuffer(RFB, c->fbo); gBindFramebuffer(DFB, c->rfbo); gBlitFramebuffer(0, 0, c->fw, c->fh, 0, 0, c->fw, c->fh, 0x4000, 0x2600); gBindFramebuffer(RFB, c->rfbo); if (sc) gEnable(0x0C11); }
     else if (c->rfb) gBindFramebuffer(RFB, c->fbo);
     gReadPixels(0, 0, (int)a[1], (int)a[2], 0x80E1, 0x8367, (void *)a[0]);      // GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV
+    if (a[3]) { QueryPerformanceCounter(&q2); c->qdraw += q1 - q0; c->qread += q2 - q1; }
     if (c->samples) gBindFramebuffer(DFB, c->dfb ? c->dfb : c->fbo);
     if (c->samples || c->rfb) gBindFramebuffer(RFB, c->rfb ? c->rfb : c->fbo);
     gPixelStorei(0x0D05, al); gPixelStorei(0x0D02, rl); gPixelStorei(0x0D03, sr); gPixelStorei(0x0D04, sp); if (pb) gBindBuffer(0x88EB, pb);
-    return gGetError();
+    if (a[3]) { QueryPerformanceCounter(&q2); c->qall += q2 - qs; }
+    return a[3] ? gGetError() | (u64)before << 16 : 0;
 }
 static u64 o_current(bctx *c, u64 *a) { return wglMakeCurrent(c->dc, a[0] ? c->rc : 0); }
 enum { K_SIZE = NSTUBS, K_PRESENT, K_CURRENT };
@@ -196,7 +199,12 @@ static MS u32 worker(bctx *c) {
     c->hwnd = CreateWindowExA(0x80, "STATIC", "OpenGL", 0x80000000, 0, 0, 16, 16, 0, 0, 0, 0);
     int bad = !c->hwnd || !(c->dc = GetDC(c->hwnd)) || !SetPixelFormat(c->dc, ChoosePixelFormat(c->dc, (void *)&pfd), (void *)&pfd);
     if (!bad && !(c->rc = wglCreateContext(c->dc))) bad = 1;
-    if (!bad && c->share && !wglShareLists(c->share->rc, c->rc)) c->fails = GetLastError();
+    if (!bad && c->core >= 0x3200) {                        // 3.2 core and later: 4.1, macOS's newest, without the old functions
+        int at[] = { 0x2091, 4, 0x2092, 1, 0x9126, 1, 0 }; void *(MS *make)(void *, void *, const int *) = 0, *n = 0;
+        if (wglMakeCurrent(c->dc, c->rc)) make = (void *)wglGetProcAddress("wglCreateContextAttribsARB");
+        if (make) n = make(c->dc, c->share ? c->share->rc : 0, at);
+        wglMakeCurrent(0, 0); if (n) { wglDeleteContext(c->rc); c->rc = n; } else bad = 1;
+    } else if (!bad && c->share && !wglShareLists(c->share->rc, c->rc)) c->fails = GetLastError();
     if (!bad && !wglMakeCurrent(c->dc, c->rc)) bad = 1;
     if (!bad && !gl_open()) bad = 1;
     if (bad) { c->fails = GetLastError(); c->state = -1; return 1; }
@@ -213,16 +221,18 @@ static MS u32 worker(bctx *c) {
         }
         idle = 0; u64 *q = c->ring + (r & (WORDS - 1)), h = q[0]; u32 k = h & 0xffff, n = h >> 16 & 0xffff;
         if (k == SKIP) { r += WORDS - (r & (WORDS - 1)); told = 1; continue; }
+        long long q0 = 0, q1; if (log_on) QueryPerformanceCounter(&q0);
         if (ow[k]) { u64 a[8]; for (u32 i = 0; i < 8; i++) a[i] = i < n ? q[1 + i] : 0; a[7] = k; c->ret = ow[k](c, a); }
         else if (fn[k]) c->ret = winvoke(fn[k], q + 1, n);
         else { c->ret = 0; c->fails = k | 1 << 30; }
+        if (log_on) { QueryPerformanceCounter(&q1); calls[k]++; qcalls[k] += q1 - q0; }
         r += 1 + n + (h >> 32); if (++told == 64) { __atomic_store_n(&c->r, r, __ATOMIC_RELEASE); told = 0; }
     }
     wglMakeCurrent(0, 0); wglDeleteContext(c->rc); ReleaseDC(c->hwnd, c->dc); DestroyWindow(c->hwnd); c->state = 3; return 0;
 }
 
 // ---- the program's side
-static u64 ask(bctx *c, int k, u64 a, u64 b, u64 d) { u64 *q = room(c, 4); q[1] = a; q[2] = b; q[3] = d; q[0] = head(k, 3, 0); sent(c, 4); wait(c); return c->ret; }
+static u64 ask(bctx *c, int k, u64 a, u64 b, u64 d) { u64 *q = room(c, 5); q[1] = a; q[2] = b; q[3] = d; q[4] = log_on; q[0] = head(k, 4, 0); sent(c, 5); wait(c); return c->ret; }
 static double now(void) { static double f; if (!f) { u32 t[2] = { 1, 1 }; int (*tb)(u32 *) = dlsym((void *)-2, "mach_timebase_info"); if (tb) tb(t); f = (double)t[0] / t[1] / 1e6; } return mach_absolute_time() * f; }      // ms
 static int bounds(bctx *c) {                               // the window part's size in pixels
     static int (*get)(int, int, int, rect *); static int looked; int cid = 0, wid = 0, sid = 0; rect r = { 0 };
@@ -238,23 +248,61 @@ static void my_viewport(void *r, int x, int y, int w, int h) {
     viewport_stub(r, x, y, w, h);
 }
 #define SW(c, at) ((c)->sw[(at) / 8])
+static void *apples(bctx *c, const char *name) {           // a function of Apple's software context, by its name
+    for (int k = 0; k < NSTUBS; k++) { const char *a = stubs[k].names, *b = name; while (*b && *a == *b) a++, b++; if (!*b && (*a == ' ' || !*a)) return SW(c, stubs[k].at); }
+    return 0; }
+#define AP(n, ...) ((void (*)())apples(c, n))(c->rend, __VA_ARGS__)
+static void paint(bctx *c) {                               // c->pix into the software context's framebuffer 0, unchanged: a texture that lies in that memory (APPLE_client_storage), and a blit.
+    if (c->sww != c->width || c->swh != c->height || c->swpix != c->pix) {      // 1200x800: 0.9 ms; glDrawPixels, 12
+        if (!c->swtex) { AP("glGenTextures", 1, &c->swtex); AP("glGenFramebuffers", 1, &c->swfbo); }
+        AP("glPixelStorei", 0x85B2, 1); AP("glBindTexture", 0x84F5, c->swtex); AP("glTexParameteri", 0x84F5, 0x2801, 0x2600); AP("glTexParameteri", 0x84F5, 0x2800, 0x2600);
+        AP("glTexImage2D", 0x84F5, 0, 0x8058, c->width, c->height, 0, 0x80E1, 0x8367, c->pix);
+        AP("glBindFramebuffer", RFB, c->swfbo); AP("glFramebufferTexture2D", RFB, 0x8CE0, 0x84F5, c->swtex, 0); AP("glReadBuffer", 0x8CE0);
+        c->sww = c->width; c->swh = c->height; c->swpix = c->pix;
+        c->swsub = apples(c, "glTexSubImage2D"); c->swblit = apples(c, "glBlitFramebuffer"); }
+    ((void (*)(void *, u32, int, int, int, int, int, u32, u32, void *))c->swsub)(c->rend, 0x84F5, 0, 0, 0, c->width, c->height, 0x80E1, 0x8367, c->pix);
+    ((void (*)(void *, int, int, int, int, int, int, int, int, u32, u32))c->swblit)(c->rend, 0, 0, c->width, c->height, 0, 0, c->width, c->height, 0x4000, 0x2600);
+}
 static void show(bctx *c) {                                // the picture into Apple's software context, and that one's swap
-    double t0 = now(); if (!bounds(c)) return;
+    double t = now(); if (!bounds(c)) return; double tb = now(); if (log_on) wait(c); double t0 = now(); c->tbound += (u64)((tb - t) * 1000); c->tdraw += (u64)((t0 - tb) * 1000);
     size_t n = (size_t)c->width * c->height * 4;
     if (c->pixn < n) { if (c->pix) munmap(c->pix, c->pixn); c->pix = mmap(0, c->pixn = n, 3, 0x1002, -1, 0); }
     u64 e = ask(c, K_PRESENT, (u64)c->pix, c->width, c->height); double t1 = now();
-    if (e || c->fails) { SAY("frame %llu: GL error 0x%llx, note 0x%x\n", c->frames, e, c->fails); c->fails = 0; }
-    ((void (*)(void *, int, int, int, int))SW(c, 0xa80))(c->rend, 0, 0, c->width, c->height);                  // glViewport
-    ((void (*)(void *, int, int))SW(c, 0x11f0))(c->rend, 0, 0);                                               // glWindowPos2i
-    ((void (*)(void *, int, int, u32, u32, void *))SW(c, 0x228))(c->rend, c->width, c->height, 0x80E1, 0x8367, c->pix); // glDrawPixels
+    if (e || c->fails) { if (c->lasterr != (e | c->fails)) SAY("frame %llu: GL error: the program's 0x%llx, here 0x%llx; note 0x%x %s\n", c->frames, e >> 16, e & 0xffff, c->fails, c->fails >> 30 == 1 ? stubs[c->fails & 0xffff].names : ""); c->lasterr = e | c->fails; c->fails = 0; }
+    paint(c);
     double t2 = now(); ((void (*)(void *))SW(c, 0x1278))(c->rend); double t3 = now();
     c->frames++; c->tread += (u64)((t1 - t0) * 1000); c->tshow += (u64)((t2 - t1) * 1000); c->tlast += (u64)((t3 - t2) * 1000);
-    if (c->frames % 60 == 0) { double t = now(); SAY("60 frames in %.0f ms: a frame's reading back %.2f ms, drawing %.2f ms, swap %.2f ms\n", t - (double)c->t0, c->tread / 60e3, c->tshow / 60e3, c->tlast / 60e3); c->t0 = (u64)t; c->tread = c->tshow = c->tlast = 0; }
+    if (c->frames % 60 == 0) { t = now(); SAY("60 frames in %.0f ms: a frame's size %.2f ms, rest of the drawing %.2f ms, reading back %.2f ms (card %.2f, copy %.2f, all %.2f), into Apple's %.2f ms, swap %.2f ms\n", t - (double)c->t0, c->tbound / 60e3, c->tdraw / 60e3, c->tread / 60e3, c->qdraw / 600e3, c->qread / 600e3, c->qall / 600e3, c->tshow / 60e3, c->tlast / 60e3); for (int j = 0; j < 8; j++) { int b = 0; for (int k = 1; k < NSTUBS; k++) if (qcalls[k] > qcalls[b]) b = k; if (calls[b]) SAY("    %s: %u calls a frame, %.2f ms\n", stubs[b].names, calls[b] / 60, qcalls[b] / 600e3); calls[b] = 0; qcalls[b] = 0; }
+        for (int k = 0; k < NSTUBS; k++) calls[k] = 0, qcalls[k] = 0;
+        c->t0 = (u64)t; c->qall = c->qdraw = c->qread = c->tbound = c->tdraw = c->tread = c->tshow = c->tlast = 0; }
 }
 static void my_swap(void *r) { show(of(r)); }
 static void (*flush_stub)(void *), (*finish_stub)(void *);
 static void my_flush(void *r) { bctx *c = of(r); if (c->dbl || c->dfb) { flush_stub(r); give(c); } else show(c); }
 static void my_finish(void *r) { bctx *c = of(r); finish_stub(r); wait(c); if (!c->dbl && !c->dfb) show(c); }
+
+// What the context says it is: the version macOS has (4.1 core, or 2.1), and of the extensions those that Apple's context has too: a
+// program calls them through libGL, which has no function for anything else.
+static const char *(*string_stub)(void *, u32), *(*stringi_stub)(void *, u32, u32); static void (*int_stub)(void *, u32, int *);
+static int same(const char *a, const char *b, char end) { while (*b && *a == *b) a++, b++; return !*b && (*a == end || !*a); }
+static void describe(bctx *c) {
+    const char *v = string_stub(c->rend, 0x1F02); if (!v) v = ""; int core = c->core >= 0x3200; const char *w = v; while (*w && *w != ' ') w++;
+    snprintf(c->version, sizeof c->version, "%s%s", core ? "4.1" : "2.1", w);
+    const char *(*as)(void *, u32) = apples(c, "glGetString"), *(*ai)(void *, u32, u32) = apples(c, "glGetStringi"); void (*an)(void *, u32, int *) = apples(c, "glGetIntegerv");
+    int na = 0, nn = 0; const char *all_a = 0, *all_n = 0; if (core) { an(c->rend, 0x821D, &na); int_stub(c->rend, 0x821D, &nn); } else { all_a = as(c->rend, 0x1F03); all_n = string_stub(c->rend, 0x1F03); }
+    char *o = c->exts = calloc(1, 32768); int left = 32000;
+    for (int i = 0; c->next_ < 512 && left > 100; i++) {
+        char e[100]; int l = 0; if (core) { if (i >= na) break; const char *x = ai(c->rend, 0x1F03, i); if (!x) continue; for (; x[l] && l < 99; l++) e[l] = x[l]; }
+        else { while (all_a && *all_a == ' ') all_a++; if (!all_a || !*all_a) break; for (; *all_a && *all_a != ' '; all_a++) if (l < 99) e[l++] = *all_a; }
+        e[l] = 0; int has = 0;
+        if (core) for (int j = 0; j < nn && !has; j++) { const char *x = stringi_stub(c->rend, 0x1F03, j); has = x && same(x, e, 0); }
+        else for (const char *x = all_n; x && *x && !has;) { has = same(x, e, ' '); while (*x && *x != ' ') x++; while (*x == ' ') x++; }
+        if (!has) continue;
+        c->extv[c->next_++] = o; for (int j = 0; j < l; j++) *o++ = e[j]; *o++ = core ? 0 : ' '; left -= l + 1; }
+}
+static const char *my_string(void *r, u32 what) { bctx *c = of(r); if (what == 0x1F02) return c->version; if (what == 0x8B8C) return c->core >= 0x3200 ? "4.10" : "1.20"; if (what == 0x1F03 && c->core < 0x3200) return c->exts; return string_stub(r, what); }
+static const char *my_stringi(void *r, u32 what, u32 i) { bctx *c = of(r); if (what == 0x1F03 && i < (u32)c->next_ && c->core >= 0x3200) return c->extv[i]; return stringi_stub(r, what, i); }
+static void my_int(void *r, u32 what, int *v) { bctx *c = of(r); int core = c->core >= 0x3200; if (core && v && what == 0x821B) *v = 4; else if (core && v && what == 0x821C) *v = 1; else if (core && v && what == 0x821D) *v = c->next_; else int_stub(r, what, v); }
 
 static bctx *find(void *cgl) { for (bctx *c = all; c; c = c->next) if (c->cgl == cgl) return c; return 0; }
 static void attach(void *pf, void *share, char *cgl) {
@@ -275,6 +323,8 @@ static void attach(void *pf, void *share, char *cgl) {
     for (int k = 0; k < NSTUBS; k++) *(void **)(cgl + stubs[k].at) = stubs[k].stub;
 #define TAKE(at, var, f) var = *(void **)(cgl + (at)); *(void **)(cgl + (at)) = (void *)f
     TAKE(0xa80, viewport_stub, my_viewport); TAKE(0x2d8, flush_stub, my_flush); TAKE(0x2d0, finish_stub, my_finish); *(void **)(cgl + 0x1278) = (void *)my_swap;
+    #define AT(n) ({ int a_ = 0; for (int k = 0; k < NSTUBS; k++) if (same(stubs[k].names, n, ' ')) a_ = stubs[k].at; a_ ? a_ : TABLE - 8; })
+    TAKE(AT("glGetString"), string_stub, my_string); TAKE(AT("glGetStringi"), stringi_stub, my_stringi); TAKE(AT("glGetIntegerv"), int_stub, my_int); describe(c);
     c->t0 = (u64)now();
     if (log_on) { const char *(*gs)(void *, u32) = *(void **)(cgl + 0x3b0); SAY("%s: %s, OpenGL %s (double buffer %d, samples %d, profile 0x%x, shared %d, note %d)\n", getprogname(), gs(c->rend, 0x1F01), gs(c->rend, 0x1F02), c->dbl, c->samples, c->core, !!c->share, c->fails); }
 }
@@ -283,7 +333,7 @@ static void detach(void *cgl) {
     if (!c) return;
     wait(c); memcpy((char *)cgl + 8, (char *)c->sw + 8, TABLE - 8);
     c->state = 2; win(SetEvent, (u64)c->event, 0, 0, 0, 0, 0); win(WaitForSingleObject, (u64)c->thread, 2000, 0, 0, 0, 0); win(CloseHandle, (u64)c->thread, 0, 0, 0, 0, 0);
-    munmap(c->ring, (WORDS + 64) * 8); if (c->pix) munmap(c->pix, c->pixn); free(c);
+    munmap(c->ring, (WORDS + 64) * 8); if (c->pix) munmap(c->pix, c->pixn); free(c->exts); free(c);
 }
 
 static int on(void) { static int v; if (!v) { char *e = getenv("XNUWIN_GL"); v = e && *e == '0' ? -1 : 1; log_on = getenv("XNUWIN_GL_LOG") != 0; } return v > 0; }
