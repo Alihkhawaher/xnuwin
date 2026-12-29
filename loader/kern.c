@@ -404,6 +404,13 @@ static void shared_remove(uint64_t addr) {             // its view is being unma
         if (shared_views[i].addr == addr) { CloseHandle(shared_views[i].sec); shared_views[i].addr = 0; }
     ReleaseSRWLockExclusive(&shared_lock);
 }
+static int shared_starts(uint64_t addr) {              // a view kept here begins there (inside its Windows view: map_section)
+    int y = 0;
+    AcquireSRWLockShared(&shared_lock);
+    for (int i = 0; i < SHARED_MAX && !y; i++) y = shared_views[i].addr == addr;
+    ReleaseSRWLockShared(&shared_lock);
+    return y;
+}
 static HANDLE shared_find(uint64_t addr, uint64_t *off) {   // the section under addr, and addr's offset in it
     HANDLE h = NULL;
     AcquireSRWLockShared(&shared_lock);
@@ -418,9 +425,11 @@ static HANDLE shared_find(uint64_t addr, uint64_t *off) {   // the section under
 // A view of section sec (offset off, size bytes) at *addrp, or anywhere (64 KB aligned)
 static int64_t map_section(HANDLE sec, uint64_t off, uint64_t size, uint64_t *addrp, int anywhere, int prot) {
     DWORD access = (prot & VM_PROT_WRITE) ? FILE_MAP_WRITE : FILE_MAP_READ;
-    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)size, anywhere ? NULL : (void *)*addrp);
+    uint64_t in = anywhere ? off & 0xFFFF : 0;             // Windows maps from a multiple of 64 KB: from the one before
+    off -= in;
+    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)(size + in), anywhere ? NULL : (void *)*addrp);
     if (!p) return KERN_NO_SPACE;
-    *addrp = (uint64_t)p;
+    *addrp = (uint64_t)p + in;
     return KERN_SUCCESS;
 }
 
@@ -884,9 +893,9 @@ static int vm_free(uint64_t addr, uint64_t size) {
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((void *)addr, &mbi, sizeof mbi) || mbi.State == MEM_FREE) return 0;
     if (mbi.Type == MEM_MAPPED && bsd_fview_free(addr, size)) return 1;   // a read-only file mapping (bsd.c)
-    if (mbi.Type == MEM_MAPPED && addr == (uint64_t)mbi.AllocationBase) {  // a view (shm_open's mmap, shared memory): all of it
-        shared_remove(addr);
-        return UnmapViewOfFile((void *)addr);
+    if (mbi.Type == MEM_MAPPED && (addr == (uint64_t)mbi.AllocationBase || shared_starts(addr))) {  // a view (shm_open's mmap, shared
+        shared_remove(addr);                               // memory): all of it
+        return UnmapViewOfFile(mbi.AllocationBase);
     }
     size = (size + 0xFFF) & ~0xFFFull;
     uint64_t base = (uint64_t)mbi.AllocationBase, end = base;
@@ -1152,9 +1161,9 @@ swapblk *thread_attach(uint32_t thread_port) {
     // pid: set before the first thread after execve; uid (XNUWIN_UID, launchd-lite's daemons: 0) for audit tokens
     char uv[16];
     uint64_t uid = GetEnvironmentVariableA("XNUWIN_UID", uv, sizeof uv) ? (uint64_t)atoi(uv) : 501;
-    uint64_t a[3] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid };
+    uint64_t a[4] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid, GetCurrentThreadId() };
     xw_resp r;
-    if (rpc(b, OP_HELLO, a, 3, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
+    if (rpc(b, OP_HELLO, a, 4, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
     // its audit session: one it inherited from a parent started from Windows (XNUWIN_AUDIT "auid:asid") goes to
     // xnuwin-server; otherwise the one xnuwin-server set up (its parent's, or launchd's PSPA_AU_SESSION)
     // A program started from Windows as a user (not root) joins that user's login, when there is one: its audit
@@ -1559,6 +1568,7 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
     switch (n) {
     case 10: {                         // _kernelrpc_mach_vm_allocate_trap(task, *addr, size, flags)
         uint64_t *addrp = (uint64_t *)a2;
+        if (!a3) { *addrp = 0; return KERN_SUCCESS; }      // as XNU: nothing asked, nothing given (coreaudiod's empty names)
         void *p = vm_alloc((a4 & VM_FLAGS_ANYWHERE) ? NULL : (void *)*addrp, a3, PAGE_READWRITE, lazy_tag((uint32_t)a4));
         if (!p) return KERN_NO_SPACE;
         *addrp = (uint64_t)p;
@@ -1745,10 +1755,30 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         return rpc_simple(b, OP_SEM_SIGNAL, a1, 0, 0, NULL);
     case 34:                           // semaphore_signal_all_trap(sem)
         return rpc_simple(b, OP_SEM_SIGNAL_ALL, a1, 0, 0, NULL);
+    case 35:                           // semaphore_signal_thread_trap(sem, thread): whichever thread waits
+        return rpc_simple(b, OP_SEM_SIGNAL, a1, 0, 0, NULL);
+    case 37: case 39: {                // semaphore_wait_signal_trap(wait, signal) / semaphore_timedwait_signal_trap(wait, signal, sec, nsec)
+        uint64_t a[5] = { (uint32_t)a1, (uint32_t)a2, n == 39, (uint32_t)a3, (uint32_t)a4 }, ov[4];   // one step: Core Audio's IO messages
+        return server_call(b, OP_SEM_WAIT_SIGNAL, a, 5, NULL, 0, ov, NULL, NULL);
+    }
     case 36:                           // semaphore_wait_trap(sem)
         return rpc_simple(b, OP_SEM_WAIT, a1, 0, 0, NULL);
     case 38:                           // semaphore_timedwait_trap(sem, sec, nsec)
         return rpc_simple(b, OP_SEM_TIMEDWAIT, a1, a2, a3, NULL);
+    case 90: {                         // mach_wait_until_trap(deadline): Core Audio's IO threads sleep to their next cycle so
+        extern uint64_t commpage_mach_time(void);
+        extern int sig_wait(swapblk *b, int n, const HANDLE *hs, DWORD ms);
+        uint64_t now = commpage_mach_time();
+        if ((uint64_t)a1 <= now) return KERN_SUCCESS;
+        HANDLE h = CreateWaitableTimerExA(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!h) h = CreateWaitableTimerExA(NULL, NULL, 0, TIMER_ALL_ACCESS);
+        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(((uint64_t)a1 - now + 99) / 100);
+        int w = -1;
+        if (h && SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE)) w = sig_wait(b, 1, &h, INFINITE);
+        if (h) CloseHandle(h);
+        if (w == -2) { b->interrupted = 0; return 14; }    // KERN_ABORTED: a signal
+        return KERN_SUCCESS;
+    }
     // mk_timer: a port that gets a message at a mach_absolute_time() deadline (xnuwin-server times it)
     case 91: {                         // mk_timer_create() -> the port's name (MACH_PORT_NULL on failure)
         o = 0;

@@ -102,6 +102,19 @@ static void audit_change(uint32_t auid, uint32_t asid) {
     bsd_audit_set(auid, (uint32_t)o[0]);
 }
 #define SHM_MAX (1u << 20)             // a shared memory object's section (shm_open): 1 MB
+static int shm_name(const char *name, char *sec, size_t n) {   // its Windows name; 0 for an empty one
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    int k = snprintf(sec, n, "Local\\xnuwin-shm-%lu-", session);
+    for (const char *c = name; *c && k < (int)n - 1; c++) sec[k++] = *c == '\\' ? '_' : *c;
+    sec[k] = 0;
+    return *name != 0;
+}
+static swapblk *blk(void);
+static void shm_keep(const char *sec, int keep) {   // xnuwin-server holds it from here on, or lets it go
+    uint64_t a[1] = { (uint64_t)keep }, o[4];
+    server_call(blk(), OP_SHM_KEEP, a, 1, sec, (uint32_t)strlen(sec) + 1, o, NULL, NULL);
+}
 #define GID (UID ? 20u : 0u)
 
 // ---- fd table ------------------------------------------------------------------------
@@ -388,6 +401,13 @@ static void win_path(const char *p, char *out, size_t n) {
     if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
+    } else if (!strncmp(p, "/.fseventsd", 11) && (!p[11] || p[11] == '/')) {
+        // The Data volume's own (no firmlink leads to it): / has none. fseventsd finds one on another device than /'s, and
+        // starts no log for / at all: nobody heard of a change, and FSEventStreamStart waited 10 s and failed. Without it,
+        // it keeps /'s in /private/var/db/fseventsd, as on a Mac.
+        snprintf(out, n, "%s\\.not-in-root%s", root, p);
+        for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+        return;
     }
     if (p[0] == '/') p = mid_links(p, m, sizeof m);
     if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
@@ -2333,7 +2353,14 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     // wq_max_threads / 2 requests work at once, and without an answer it took whatever its stack held.
     if (!strcmp(name, "kern.wq_max_threads")) return sysctl_int(old, oldlenp, 512, 4);
     if (!strcmp(name, "kern.wq_max_constrained_threads")) return sysctl_int(old, oldlenp, 64, 4);
-    if (!strcmp(name, "kern.osvariant_status")) return sysctl_int(old, oldlenp, 0, 8);   // a customer build, nothing special
+    // what kind of system this is: launchd works it out at boot and sets it, everybody else reads it (with nothing there,
+    // each works it out for itself, and os_variant_copy_description ended coreaudiod: "os_variant had unexpected status")
+    if (!strcmp(name, "kern.osvariant_status")) {
+        uint64_t a[2] = { xnuwin_pid == 1 && sysctl_new && sysctl_newlen >= 8, 0 }, o[4] = { 0 };
+        if (a[0]) memcpy(&a[1], sysctl_new, 8);
+        server_call(blk(), OP_OSVARIANT, a, 2, NULL, 0, o, NULL, NULL);
+        return sysctl_int(old, oldlenp, (int64_t)o[0], 8);
+    }
     if (!strcmp(name, "kern.minimalboot") || !strcmp(name, "kern.serverperfmode") || !strcmp(name, "hw.ephemeral_storage") ||
         !strcmp(name, "kern.initproc_spawned"))
         return sysctl_int(old, oldlenp, 0, 4);
@@ -2828,16 +2855,27 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     // POSIX_SPAWN_POSIX_CRED_UID 0x10000, _LOGIN 0x80000, which posix_spawnattr_set_uid_np / _set_login_np set),
     // in its Windows environment. (Bit 1 was taken for the uid before; still accepted.)
     char *wenv = NULL;
+    // a session port given (PSPA_AU_SESSION: launchd starting an app in the user's login): the child is in that session,
+    // which xnuwin-server keeps for it, not in ours. With our XNUWIN_AUDIT it moved itself back to the daemons' session,
+    // and WindowServer made that one a login of its own, user 88's, and showed it: an empty screen, and every app that
+    // asks who the session's user is (WindowManagement's clients) stopped
+    int set_audit = 0;
+    if (pa && pa_size >= 8) {
+        int cnt = *(const int32_t *)(pa + 4);
+        uint64_t asz = cnt > 0 ? (pa_size - 8) / (uint64_t)cnt : 0;
+        for (int k = 0; k < cnt && asz >= 24; k++)
+            if (*(const int32_t *)(pa + 8 + asz * (uint64_t)k) == 2 && *(const uint32_t *)(pa + 16 + asz * (uint64_t)k)) set_audit = 1;
+    }
     uint32_t cflags = cred ? *(const uint32_t *)cred : 0;
     int set_uid = (cflags & 0x10000) || (cflags & 1), set_login = (cflags & 0x80000) && cred[84];
-    if (set_uid || set_login) {
+    if (set_uid || set_login || set_audit) {
         char *blk = GetEnvironmentStringsA();
         size_t len = 0;
         for (char *e = blk; *e; e += strlen(e) + 1) len += strlen(e) + 1;
         wenv = malloc(len + 400);
         size_t o = 0;
         for (char *e = blk; *e; e += strlen(e) + 1)
-            if (!(set_uid && !_strnicmp(e, "XNUWIN_UID=", 11)) && !(set_login && !_strnicmp(e, "XNUWIN_LOGIN=", 13))) { strcpy(wenv + o, e); o += strlen(e) + 1; }
+            if (!(set_uid && !_strnicmp(e, "XNUWIN_UID=", 11)) && !(set_audit && !_strnicmp(e, "XNUWIN_AUDIT=", 13)) && !(set_login && !_strnicmp(e, "XNUWIN_LOGIN=", 13))) { strcpy(wenv + o, e); o += strlen(e) + 1; }
         if (set_uid) o += (size_t)sprintf(wenv + o, "XNUWIN_UID=%u", *(const uint32_t *)(cred + 4)) + 1;
         if (set_login) o += (size_t)snprintf(wenv + o, 300, "XNUWIN_LOGIN=%.255s", (const char *)(cred + 84)) + 1;
         wenv[o] = 0;
@@ -3723,6 +3761,25 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     }
     case 195: return 1;                                    // setrlimit
     case 75: case 78: return 1;                            // madvise, mincore (ignored)
+    case 203: case 204: {                                  // mlock, munlock(addr, len): there from here on (Core Audio's buffers), but
+        MEMORY_BASIC_INFORMATION mb;                       // Windows may page it: its own lock counts against a small working set
+        uint64_t p = (uint64_t)a1 & ~0xfffull, e = (uint64_t)a1 + (uint64_t)a2;
+        if (n == 203) mem_commit_range(p, ((e + 0xfff) & ~0xfffull) - p);
+        for (; p < e; p = (uint64_t)mb.BaseAddress + mb.RegionSize)
+            if (!VirtualQuery((void *)p, &mb, sizeof mb) || mb.State == MEM_FREE) { *err = D_ENOMEM; return 1; }
+        return 1;
+    }
+    case 324: case 325: return 1;                          // mlockall, munlockall
+    case 496: case 497: case 498: {                        // mach_eventlink_signal(port, count), _wait_until(port, seen, deadline, clock,
+        extern uint64_t commpage_mach_time(void);          // option), _signal_wait_until(port, seen, count, deadline, clock, option): the
+        uint64_t due = n == 497 ? (uint64_t)a3 : n == 498 ? (uint64_t)a4 : 0, now = commpage_mach_time(), o[4] = { 0 };   // result is
+        uint64_t a[6] = { (uint32_t)a1, n == 496 ? 1 : n == 497 ? 2 : 3, n == 496 ? 0 : (uint64_t)a2, n == 496 ? (uint64_t)a2 :   // kr << 56 | count
+                          n == 498 ? (uint64_t)a3 : 0, !due ? 0 : due > now ? due - now : 1, (uint64_t)(n == 497 ? a5 : n == 498 ? a6 : 0) };
+        int64_t kr = server_call(blk(), OP_EVENTLINK, a, 6, NULL, 0, o, NULL, NULL);
+        *val = (int64_t)((uint64_t)kr << 56 | (o[0] & 0xffffffffffffffull));
+        return 1;
+    }
+    case 531: case 548: case 557: return 1;                          // debug_syscall_reject(_config): reports of unexpected system calls: none
     case 74: {                                             // mprotect(addr, len, prot)
         DWORD old;
         int p = (int)a3;
@@ -3815,8 +3872,14 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (a1 == 1 && a3 && a4 >= 8) *(uint64_t *)a3 = (uint64_t)InterlockedIncrement64(&next_id);   // CREATE: the id
         else if (a1 == 4 && a3 && a4 >= 16) {              // CREATE2: work_interval_create_params { id, port, flags }
             *(uint64_t *)a3 = (uint64_t)InterlockedIncrement64(&next_id);
-            *(uint32_t *)(a3 + 8) = 0;                     // no port to join it by
-        } else if (a1 == 9 && a3 && a4 >= 16) *(uint32_t *)(a3 + 12) = 0;   // GET_FLAGS
+            uint64_t a[2] = { 0, *(uint32_t *)(a3 + 12) }, o[4] = { 0 };   // a port to join it by, in another process too: Core
+            server_call(blk(), OP_WORKINTERVAL, a, 2, NULL, 0, o, NULL, NULL);   // Audio gives its clients its IO thread's so
+            *(uint32_t *)(a3 + 8) = (uint32_t)o[0];
+        } else if (a1 == 9 && a3 && a4 >= 16) {            // GET_FLAGS: of the port
+            uint64_t a[2] = { 1, *(uint32_t *)(a3 + 8) }, o[4] = { 0 };
+            if (a[1] && server_call(blk(), OP_WORKINTERVAL, a, 2, NULL, 0, o, NULL, NULL)) { *err = D_EINVAL; return 1; }
+            *(uint32_t *)(a3 + 12) = (uint32_t)o[0];
+        }
         return 1;
     }
     case 500:                                              // getentropy(buf, n)
@@ -4274,18 +4337,23 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         // SHM_MAX; ftruncate only sets the size fstat reports.
         const char *name = (const char *)a1;
         if (!name || !*name) { *err = D_EINVAL; return 1; }
-        DWORD session = 0;
-        ProcessIdToSessionId(GetCurrentProcessId(), &session);
         char sec[300];
-        int k = snprintf(sec, sizeof sec, "Local\\xnuwin-shm-%lu-", session);
-        for (const char *c = name; *c && k < (int)sizeof sec - 1; c++) sec[k++] = *c == '\\' ? '_' : *c;
-        sec[k] = 0;
+        shm_name(name, sec, sizeof sec);
         int oflag = (int)a2, rw = (oflag & 3) != 0;
         HANDLE h = OpenFileMappingA(rw ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, FALSE, sec);
         if (h && (oflag & 0x200) && (oflag & 0x800)) { CloseHandle(h); *err = 17; return 1; }   // O_CREAT|O_EXCL: EEXIST
         if (!h && !(oflag & 0x200)) { *err = 2; return 1; }                                       // ENOENT
-        if (!h) h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, SHM_MAX, sec);
-        if (!h) { *err = errno_from_win(GetLastError()); return 1; }
+        if (!h) {
+            h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, SHM_MAX, sec);
+            if (!h) { *err = errno_from_win(GetLastError()); return 1; }
+            // A Windows name goes with the last handle, a macOS one stays until shm_unlink. notifyd and lsd map theirs
+            // and close the file: the next shm_open said ENOENT, and LaunchServices' clients, who look there whether
+            // their copy of the database is current, copied all of it (5 MB) for every question: Finder used two
+            // cores at rest. So xnuwin-server keeps a handle. (The maker did, until
+            // it exits: init_featureflags fills the table of all of Apple's feature flags at boot and is done, and every
+            // program found every one of them at its fallback.)
+            shm_keep(sec, 1);
+        }
         AcquireSRWLockExclusive(&fd_lock);
         int fd = fd_alloc(0);
         if (fd >= 0) { memset(&fds[fd], 0, sizeof fds[fd]); fds[fd].kind = FD_SHM; fds[fd].h = h; fds[fd].flags = oflag & 3;
@@ -4295,7 +4363,12 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         *val = fd;
         return 1;
     }
-    case 267: return 1;                                    // shm_unlink: the section goes with its last handle
+    case 267: {                                            // shm_unlink: the section goes with its last handle
+        char sec[300];
+        if (!a1 || !shm_name((const char *)a1, sec, sizeof sec)) { *err = D_EINVAL; return 1; }
+        shm_keep(sec, 0);
+        return 1;
+    }
     case 242: case 245: {                                  // fsctl(path, cmd, data, options) / ffsctl(fd, ...)
         // APFSIOC_GET_ROOT_DEVICE_STATUS? (_IOR('J', 106, 8)): launchd asks of "/" at boot; 0 is a healthy
         // root volume. Other file-system controls are not there.
@@ -4969,8 +5042,8 @@ int bsd_mmap_file(int64_t fd, uint64_t addr, uint64_t len, int prot, int flags, 
     if (!e) return D_EBADF;
     if (e->kind == FD_SHM) {                                        // shared memory: a view of its section
         if (!len || (uint64_t)off + len > SHM_MAX) return D_EINVAL;
-        DWORD access = (prot & 2) ? FILE_MAP_WRITE : FILE_MAP_READ;
-        void *v = MapViewOfFileEx(e->h, access, (DWORD)((uint64_t)off >> 32), (DWORD)off, len, (flags & 0x10) ? (void *)addr : NULL);
+        // kept with the file views, so that a fork's child has it too, at the same address (login: the feature flags' table)
+        uint8_t *v = fview_map(e->h, (uint64_t)off, (len + 0xFFF) & ~0xFFFull, (flags & 0x10) ? addr - ((uint64_t)off & 0xFFFF) : 0, (prot & 2) ? 2 : 1);
         if (!v) return D_ENOMEM;
         *out = (uint64_t)v;
         return 0;

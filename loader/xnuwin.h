@@ -9,7 +9,8 @@
 #define LD_PATH 1024                   // macOS frameworks nest deep; Windows paths beyond MAX_PATH use \\?\ internally
 
 extern int verbose;
-#define LOG(...)  fprintf(stderr, "[xnuwin] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...)  log_line("[xnuwin] " __VA_ARGS__)
 #define VLOG(...) do { if (verbose) LOG(__VA_ARGS__); } while (0)
 #define DIE(...)  do { LOG(__VA_ARGS__); fflush(stderr); ExitProcess(3); } while (0)
 
