@@ -162,6 +162,7 @@ void bsd_init(const char *root_dir) {
 }
 
 static fdent *fd_get(int64_t fd) {
+    fd = (int32_t)fd;                  // an int: a caller may leave anything in the register's upper half (Rust's close did, and its pipes never ended)
     if (fd < 0 || fd >= MAX_FDS || fds[fd].kind == FD_FREE) return NULL;
     return &fds[fd];
 }
@@ -3877,7 +3878,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         if (!(e = fd_get(a1))) { *err = D_EBADF; return 1; }
         int to = n == 41 ? fd_reserve(0) : (int)a2;
         if (to < 0 || to >= MAX_FDS) { *err = D_EBADF; return 1; }
-        if (n == 90 && to == a1) { *val = to; return 1; }
+        if (n == 90 && to == (int32_t)a1) { *val = to; return 1; }
         if (fds[to].kind != FD_FREE) fd_close(&fds[to]);
         fd_copy(&fds[to], e);
         fds[to].cloexec = 0;
