@@ -22,10 +22,16 @@ typedef struct iosplane {
     uint64_t width, height, offset, bpr, size, bpe, ew, eh;
     uint8_t ncomp, comp[5][4];         // the components' bit depths, bit offsets, names, types, ranges
 } iosplane;
+typedef struct iosuse {                // what one task holds of a surface
+    task *t;
+    int refs, use[2];                  // creations and lookups; whether it uses it, per category (0 the usual one)
+} iosuse;
 typedef struct iosurf {
     uint32_t id;
     int refs;                          // creations and lookups, less releases
-    HANDLE sec, page;                  // the memory; the shared page (the seed)
+    HANDLE sec, page;                  // the memory; the shared page: +0xc u32 the seed (it changes when the pixels were
+    uint8_t *shared;                   //   written), +0x18 u32[2] how many tasks use it; and its view here
+    iosuse *uses; int nuses, cuses;
     uint64_t alloc, width, height, bpr, bpe, ew, eh;
     uint32_t format, cache, subsampling;
     int nplanes; iosplane planes[IOS_PLANES];
@@ -116,6 +122,29 @@ static uint64_t ios_num(ioval *d, const char *k, uint64_t dflt) {
 // ---- surfaces --------------------------------------------------------------------------------------------
 static iosurf *ios_find(uint32_t id) { for (iosurf *s = ios_list; s; s = s->next) if (s->id == id) return s; return NULL; }
 
+// What task t holds of s (made when it holds nothing yet)
+static iosuse *ios_use(iosurf *s, task *t) {
+    for (int i = 0; i < s->nuses; i++) if (s->uses[i].t == t) return &s->uses[i];
+    for (int i = 0; i < s->nuses; i++) if (!s->uses[i].t) { s->uses[i] = (iosuse){ t, 0, { 0, 0 } }; return &s->uses[i]; }
+    if (s->nuses == s->cuses) {
+        iosuse *n = realloc(s->uses, sizeof *n * (size_t)(s->cuses + 4));
+        if (!n) return NULL;
+        s->uses = n; s->cuses += 4;
+    }
+    s->uses[s->nuses] = (iosuse){ t, 0, { 0, 0 } };
+    return &s->uses[s->nuses++];
+}
+// IOSurface{Increment,Decrement}UseCount: the framework counts within a process and says when its count leaves 0 or is 0
+// again. IOSurfaceIsInUse reads the sum: a pool of picture buffers (CVPixelBufferPool) hands one out again only when no
+// process uses it. (Not counted, the video decoder wrote the next tiles of a HEIC picture over ones not read yet.)
+static void ios_count(iosurf *s, task *t, uint32_t cat, int d) {
+    if (cat > 1 || !s->shared) return;
+    iosuse *u = ios_use(s, t);
+    if (!u || (d < 0 && !u->use[cat])) return;
+    u->use[cat] += d;
+    InterlockedAdd((volatile LONG *)(s->shared + 0x18 + 4 * cat), d);
+}
+
 static uint64_t ios_made, ios_freed;   // bytes (statistics)
 // The planes the client asked for (IOSurfacePlaneInfo: a dictionary each); returns the bytes they need
 static uint64_t ios_planes(iosurf *s, ioval *props) {
@@ -200,6 +229,7 @@ static iosurf *ios_create(ioval *props) {
         if (s->page) CloseHandle(s->page);
         free(s); return NULL;
     }
+    s->shared = MapViewOfFile(s->page, FILE_MAP_ALL_ACCESS, 0, 0, 0x10000);
     s->values = iv_new(IV_DICT);
     s->id = ios_next_id++;
     s->refs = 0;
@@ -258,6 +288,8 @@ static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     memcpy(r + 0x58, &np, 4);
     c->niout = n;
     s->refs++;
+    iosuse *u = ios_use(s, t);
+    if (u) u->refs++;
     return 0;
 }
 
@@ -268,9 +300,34 @@ static void ios_release(iosurf *s) {
     VLOG("iokit: IOSurface %u released\n", s->id);
     ios_freed += s->alloc;
     CloseHandle(s->sec); CloseHandle(s->page);
+    if (s->shared) UnmapViewOfFile(s->shared);
+    free(s->uses);
     if (s->port) s->port->io = NULL;
     iv_free(s->values);
     free(s);
+}
+
+// A task ended: what it held of every surface goes (its uses; the surfaces only it had)
+static void ios_task_gone(task *t) {
+    for (iosurf *s = ios_list, *next; s; s = next) {
+        next = s->next;
+        for (int i = 0; i < s->nuses; i++) {
+            iosuse *u = &s->uses[i];
+            if (u->t != t) continue;
+            for (int k = 0; k < 2; k++) if (u->use[k] && s->shared) InterlockedAdd((volatile LONG *)(s->shared + 0x18 + 4 * k), -u->use[k]);
+            int n = u->refs;
+            u->t = NULL; u->refs = u->use[0] = u->use[1] = 0;
+            if (n > 0) { s->refs -= n - 1; ios_release(s); }
+            break;
+        }
+    }
+}
+// Nobody holds a send right to a surface's port any more: the port's hold on the surface goes
+void ios_port_unused(port *p) {
+    iosurf *s = p->io;
+    if (!s) return;
+    p->io = NULL; s->port = NULL;
+    ios_release(s);
 }
 
 // IOSurfaceRootUserClient: the selectors IOSurface.framework calls (0 create, 4 lookup, 0xd limits, 9/0xa/0xb values,
@@ -320,7 +377,7 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
     case 0x23: {                                                        // create a Mach port for surface id -> its name
         iosurf *s = c->nsin ? ios_find((uint32_t)in[0]) : NULL;
         if (!s) return kIOReturnNotFound;
-        if (!s->port) { s->port = port_new(KO_IOSURFACE); s->port->io = s; }
+        if (!s->port) { s->port = port_new(KO_IOSURFACE); s->port->io = s; s->refs++; }   // the port holds it: sent on, then released here
         c->sout[0] = insert_right(cn->owner, (right){ s->port, PORT_SEND }); c->nsout = 1;
         return 0;
     }
@@ -334,15 +391,26 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
     return 0;
 }
 
-// Its traps: 2 lock, 3 unlock (nothing to do: the memory is always there), 5 release(id); the rest succeed
+// Its traps: 0 and 1 use count up and down (id, category); 2 lock, 3 unlock (id, options, &seed: the memory is always
+// there, only the seed changes, when a lock for writing ends); 5 release(id); the rest succeed
 static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
-    (void)cn;
-    if (index == 5) {
+    if (index <= 3 || index == 5) {
         iosurf *s = ios_find((uint32_t)a[0]);
-        if (s) ios_release(s);
+        if (!s) return index == 5 ? 0 : kIOReturnNotFound;
+        if (index <= 1) ios_count(s, cn->owner, (uint32_t)a[1], index ? -1 : 1);
+        else if (index == 5) {
+            iosuse *u = ios_use(s, cn->owner);
+            if (u && u->refs > 0) u->refs--;
+            ios_release(s);
+        } else if (s->shared) {
+            volatile LONG *seed = (volatile LONG *)(s->shared + 0xc);
+            uint32_t now = (uint32_t)(index == 3 && !(a[1] & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
+            SIZE_T got;
+            if (a[2] && cn->owner->proc) WriteProcessMemory(cn->owner->proc, (void *)(uintptr_t)a[2], &now, 4, &got);
+        }
         return 0;
     }
-    if (index != 2 && index != 3) VLOG("iokit: IOSurfaceRootUserClient trap %u (0x%llx, 0x%llx, 0x%llx): accepted\n", index,
+    VLOG("iokit: IOSurfaceRootUserClient trap %u (0x%llx, 0x%llx, 0x%llx): accepted\n", index,
                                        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
     return 0;
 }
