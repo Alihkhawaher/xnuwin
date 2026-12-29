@@ -21,4 +21,7 @@ int mem_snapshot(mregion *out, int max);
 extern SRWLOCK place_lk;
 void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot);
 void *place_map(HANDLE sec, DWORD access, uint64_t off, SIZE_T size, void *want);
+int place_begin(uint64_t base, uint64_t size);            // that memory is about to be swapped (place_lk held): its slot
+void place_end(int slot);
+int place_fault(uint64_t addr, int write);                // the exception handler: a touch of memory being swapped (1: it is back)
 HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg);   // a thread for macOS code (Windows places its stack)

@@ -115,6 +115,9 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // a first touch of lazily committed memory (mem.c), likewise
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && mem_fault(ep->ExceptionRecord->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
+    // a touch of memory that is being swapped for shared memory (kern.c, mem.c), likewise
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] <= 1 &&
+        place_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0] == 1)) return EXCEPTION_CONTINUE_EXECUTION;
     if (watch_hit(ep)) return EXCEPTION_CONTINUE_EXECUTION;   // XNUWIN_WATCH_STR (debugging, watch.c)
     swapblk *b = blk();
     if (!b || !b->in_mac) {

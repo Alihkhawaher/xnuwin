@@ -91,6 +91,34 @@ static int commit_reserved(const mregion *r, uint64_t a, uint64_t e) {
     }
     return any;
 }
+// Threads that touch memory while it is swapped fault, for some microseconds: they wait here and go on. Without locks:
+// the handler may run with macOS's TSD in the TEB. The last 16 swaps are kept, as one may be over before its fault is looked at.
+static struct { volatile uint64_t base, end; volatile LONG busy; } swaps[16];
+static int swap_next;
+int place_begin(uint64_t base, uint64_t size) {
+    int i = swap_next++ & 15;
+    swaps[i].end = 0;
+    MemoryBarrier();
+    swaps[i].base = base; swaps[i].busy = 1;
+    MemoryBarrier();
+    swaps[i].end = base + size;
+    return i;
+}
+void place_end(int i) { MemoryBarrier(); swaps[i].busy = 0; }
+int place_fault(uint64_t addr, int write) {
+    if (!pNtQuery) return 0;
+    int hit = 0;
+    for (int i = 0; i < 16; i++) {
+        if (addr < swaps[i].base || addr >= swaps[i].end) continue;
+        hit = 1;
+        while (swaps[i].busy && addr >= swaps[i].base && addr < swaps[i].end) YieldProcessor();
+    }
+    if (!hit) return 0;
+    MEMORY_BASIC_INFORMATION m; SIZE_T got = 0;
+    if (pNtQuery((HANDLE)-1, (PVOID)addr, 0, &m, sizeof m, &got) < 0 || m.State != MEM_COMMIT) return 0;
+    DWORD w = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;   // a real fault stays one
+    return (m.Protect & (write ? w : w | PAGE_READONLY | PAGE_EXECUTE_READ)) && !(m.Protect & PAGE_GUARD);
+}
 int mem_fault(uint64_t addr) {
     if (!pNtAlloc) return 0;
     lock();

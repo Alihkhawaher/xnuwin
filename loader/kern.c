@@ -625,7 +625,7 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     uint8_t *tmp = sec ? place_map(sec, FILE_MAP_WRITE, 0, (SIZE_T)sz, NULL) : NULL;
     if (!tmp) { if (sec) CloseHandle(sec); return NULL; }
-    memcpy(tmp, (void *)base, (size_t)sz);
+    if (!share) memcpy(tmp, (void *)base, (size_t)sz);
     if (!share && !reuse) { UnmapViewOfFile(tmp); return sec; }   // a writable copy: its own, always
     if (!share) {                      // kept as the latest copy of its range (the oldest of 8 goes)
         AcquireSRWLockExclusive(&last_lk);
@@ -644,7 +644,12 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     // the swap: free the private memory, map the section in its place. Nothing of xnuwin's allocates in between
     // (place_lk): another thread's small allocation once took the hole, in coreservicesd, and the desktop never came.
     // (A heap of Windows' own that grows still can, but that is rare.)
+    // Another thread that touches the memory meanwhile waits in place_fault; read-only first, so no write is missed.
     AcquireSRWLockExclusive(&place_lk);
+    int slot = place_begin(base, sz);
+    DWORD was;
+    VirtualProtect((void *)base, (SIZE_T)sz, PAGE_READONLY, &was);
+    memcpy(tmp, (void *)base, (size_t)sz);
     mem_untrack(base);
     int freed = VirtualFree((void *)base, 0, MEM_RELEASE);
     DWORD ferr = freed ? 0 : GetLastError(), merr = 0;
@@ -652,6 +657,8 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         if (freed) merr = GetLastError();
         void *back = VirtualAlloc((void *)base, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);   // put it back
         if (back) { memcpy(back, tmp, (size_t)sz); mem_track(base, sz, MR_ANON); }
+        if (!freed || (back && prot != PAGE_READWRITE)) VirtualProtect((void *)base, (SIZE_T)sz, prot, &was);
+        place_end(slot);
         ReleaseSRWLockExclusive(&place_lk);
         UnmapViewOfFile(tmp); CloseHandle(sec);
         LOG("mach_make_memory_entry_64: cannot turn 0x%llx (0x%llx bytes) into shared memory: %s error %lu%s\n",
@@ -659,9 +666,10 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
             back ? "" : "; the memory is lost");
         return NULL;
     }
+    if (prot != PAGE_READWRITE) VirtualProtect((void *)base, (SIZE_T)sz, prot, &was);
+    place_end(slot);
     ReleaseSRWLockExclusive(&place_lk);
     UnmapViewOfFile(tmp);
-    if (prot != PAGE_READWRITE) { DWORD old; VirtualProtect((void *)base, (SIZE_T)sz, prot, &old); }
     shared_add(base, sz, sec);
     return sec;
 }
