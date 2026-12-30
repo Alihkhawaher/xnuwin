@@ -3675,10 +3675,9 @@ static int thread_chdir(const char *p) {
     blk()->tcwd = strdup(mac);
     return 0;
 }
-static __attribute__((noinline)) int in_thread_cwd(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
-    const char *cwd = blk()->tcwd;
-    int64_t a[6] = { a1, a2, a3, a4, a5, a6 };
-    int p = -1, q = -1, at = 0;                            // where its paths are; at: each after its folder's fd
+// Where a call's paths are (-1: none); returns 1 when each comes after its folder's fd.
+static int path_args(uint32_t n, int *first, int *second) {
+    int p = -1, q = -1, at = 0;
     switch (n) {
     case 5: case 10: case 12: case 14: case 15: case 16: case 33: case 34: case 56: case 58: case 59: case 132: case 136: case 137: case 138:
     case 157: case 188: case 190: case 191: case 200: case 220: case 221: case 234: case 236: case 238: case 240: case 277: case 279:
@@ -3689,6 +3688,29 @@ static __attribute__((noinline)) int in_thread_cwd(uint32_t n, int64_t a1, int64
     case 474: case 517: p = 2; at = 1; break;
     case 462: case 465: case 471: case 488: p = 1; q = 3; at = 1; break;
     }
+    *first = p; *second = q;
+    return at;
+}
+// "/.nofollow/<path>": the path, with no symlink followed anywhere on the way (ELOOP). Finder's copying helper names
+// what it copies so; as a folder that isn't there, every copy, duplicate and paste ended with "item not found" (-43).
+#define NOFOLLOW_LEN 10
+static int is_nofollow(const char *p) { return (uint64_t)p >= 0x1000 && p[0] == '/' && p[1] == '.' && !strncmp(p, "/.nofollow/", NOFOLLOW_LEN + 1); }
+static int nofollow_check(const char *p) {                 // the folders on the way: 0, or ELOOP at a symlink
+    char b[LD_PATH];
+    if (strlen(p) >= sizeof b) return 63;                  // ENAMETOOLONG
+    for (const char *s = p; (s = strchr(s + 1, '/')); ) {
+        d_stat64 st; int64_t v = 0; int e = 0;
+        memcpy(b, p, (size_t)(s - p)); b[s - p] = 0;
+        bsd_syscall(340, (int64_t)b, (int64_t)&st, 0, 0, 0, 0, &v, &e);
+        if (e) return 0;                                   // the call itself says what is wrong
+        if ((st.st_mode & 0170000) == S_IFLNK) return 62;    // ELOOP
+    }
+    return 0;
+}
+static __attribute__((noinline)) int in_thread_cwd(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
+    const char *cwd = blk()->tcwd;
+    int64_t a[6] = { a1, a2, a3, a4, a5, a6 };
+    int p, q, at = path_args(n, &p, &q);
     char pb[LD_PATH], qb[LD_PATH];
     if (p >= 0 && (!at || (int32_t)a[p - 1] == AT_FDCWD)) a[p] = (int64_t)thread_abs(cwd, (const char *)a[p], pb, sizeof pb);
     if (q >= 0 && (!at || (int32_t)a[q - 1] == AT_FDCWD)) a[q] = (int64_t)thread_abs(cwd, (const char *)a[q], qb, sizeof qb);
@@ -3696,6 +3718,18 @@ static __attribute__((noinline)) int in_thread_cwd(uint32_t n, int64_t a1, int64
 }
 
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
+    int p, q;
+    path_args(n, &p, &q);
+    if (p >= 0) {
+        int64_t *a[6] = { &a1, &a2, &a3, &a4, &a5, &a6 };
+        for (int i = 0; i < 2; i++) {
+            int k = i ? q : p;
+            if (k < 0 || !is_nofollow((const char *)*a[k])) continue;
+            *a[k] += NOFOLLOW_LEN;
+            int e = nofollow_check((const char *)*a[k]);
+            if (e) { *val = -1; *err = e; return 1; }
+        }
+    }
     int r = blk()->tcwd ? in_thread_cwd(n, a1, a2, a3, a4, a5, a6, val, err) : bsd_call(n, a1, a2, a3, a4, a5, a6, val, err);
     fd_moved(n, (int32_t)a1, a3, *val, *err);
     return r;
