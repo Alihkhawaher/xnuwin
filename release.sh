@@ -14,7 +14,7 @@ bins="xnuwin.exe xnuwin-server.exe xnuwin-display.exe xnuwin-setup.exe xnuwin-pr
       XnuwinHID.plugin/Contents/Info.plist XnuwinHID.plugin/Contents/MacOS/XnuwinHID
       XnuwinSound.driver/Contents/Info.plist XnuwinSound.driver/Contents/MacOS/XnuwinSound XnuwinGL.dylib"
 files="README.md LICENSE docs/session.md docs/desktop.md helper/com.xnuwin.dnssd.plist session/lean.sh session/configd-nonet.sh session/login-permit.sh
-       session/desktop.sh session/desktop-agents.sh session/modes.rb tools/setup-desktop.ps1 tools/start-desktop.ps1
+       session/desktop.sh session/desktop-agents.sh session/modes.rb session/wallpaper.plist tools/setup-desktop.ps1 tools/start-desktop.ps1
        tools/install-macos.ps1 tools/uninstall-macos.ps1 tools/setup-session.ps1 tools/start-session.ps1
        tools/stop-session.ps1 tools/memguard.ps1"
 
