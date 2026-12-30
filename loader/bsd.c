@@ -1968,7 +1968,9 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     uint32_t path_ref = 0;
     if (cmn & A_CMN_FULLPATH) { path_ref = o; o += 8; }   // attrreference_t, the string after the fixed part
     if (cmn & A_CMN_ADDEDTIME) PUTTS(st->st_birthtimespec);   // added to its folder: when it was made
-    if (cmn & A_CMN_ERROR) PUT4(0);
+    // no error: not marked returned, so nothing packed for it either. (With the four bytes there, DesktopServices read all
+    // behind them wrongly: a folder's link count as its mount status, so every plain folder was a volume to Finder.)
+    if ((cmn & A_CMN_ERROR) && (inval || !ret)) PUT4(0);
     if (cmn & A_CMN_DATA_PROTECT_FLAGS) PUT4(0);
     // directory attributes for a directory, file attributes for anything else; both always with
     // FSOPT_PACK_INVAL_ATTRS (the invalid ones not marked returned)
@@ -1991,7 +1993,9 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     if (ext & A_CMNEXT_LINKID) PUT8(st->st_ino);
     if (ext & A_CMNEXT_REALDEVID) {
         extern uint32_t vfs_root_dev(void);
-        PUT4((st->st_ino >> 32) == 0x0fffffff ? vfs_root_dev() : (uint32_t)st->st_dev);   // the system volume's files say the pair's
+        // the system volume's files, whose st_dev is the pair's, and / itself. (With the pair's for /, everything was on the
+        // system volume to DesktopServices, so protected: Finder could make, rename, copy and delete nothing.)
+        PUT4((st->st_ino >> 32) == 0x0fffffff || !strcmp(name, "/") ? vfs_root_dev() : (uint32_t)st->st_dev);
     }
     if (ext & A_CMNEXT_CLONEID) PUT8(st->st_ino);
     if (ext & A_CMNEXT_EXT_FLAGS) PUT8(0);
@@ -4661,6 +4665,13 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         uint8_t *buf = (uint8_t *)(n == 476 ? a4 : a3);
         uint64_t size = (uint64_t)(n == 476 ? a5 : a4), opts = (uint64_t)(n == 476 ? a6 : a5);
         if (!al || al[0] != 5) { *err = D_EINVAL; return 1; }   // ATTR_BIT_MAP_COUNT
+        // a file reached by its number ("/.vol/<device>/<id>") has its real name and path, as the vnode's in XNU
+        // (TextEdit showed "844424930975545" as the title of a file opened from Finder's search)
+        char byid[LD_PATH];
+        const char *ap = (const char *)(n == 220 ? a1 : at ? a2 : 0);
+        if ((uint64_t)ap >= 0x1000 && ap[0] == '/' && ap[1] == '.' && ap[2] == 'v' && bsd_vol_path(ap, byid, sizeof byid)) {
+            if (at) a2 = (int64_t)byid; else a1 = (int64_t)byid;
+        }
         // ATTR_CMN_FULLPATH: the object's absolute path, symlinks followed; with FSOPT_NOFOLLOW the last name is
         // not followed (the link's own path: its folder's real path and its name), as XNU's vn_getpath of the link
         char full[LD_PATH], ab[LD_PATH], fl2[LD_PATH];
