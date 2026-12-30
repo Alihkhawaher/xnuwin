@@ -314,6 +314,77 @@ static void to_fb(HWND h, LPARAM lp, int screen, int32_t *x, int32_t *y) {   // 
     if (cur_h && *y >= (int32_t)cur_h) *y = (int32_t)cur_h - 1;
 }
 
+// ---- while macOS starts ----
+// Its window stays dark for a minute, on a new installation for several: until the desktop's first window is in
+// xnuwin-winlist's list, a small panel in the middle says so, with the time. (A window of its own: what GDI draws
+// into the big one is hidden by the swap chain.)
+static HWND note;
+static ULONGLONG note_t0;
+static FILETIME note_since;
+static char note_list[MAX_PATH];
+static int dpi_of(HWND h) {
+    UINT (WINAPI *dpi)(HWND) = (UINT (WINAPI *)(HWND))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    return dpi ? (int)dpi(h) : 96;
+}
+static LRESULT CALLBACK noteproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m != WM_PAINT) return DefWindowProcW(h, m, wp, lp);
+    PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+    RECT r; GetClientRect(h, &r);
+    int dpi = dpi_of(h), s = (int)((GetTickCount64() - note_t0) / 1000);
+    HBRUSH b = CreateSolidBrush(RGB(38, 38, 40)); FillRect(dc, &r, b); DeleteObject(b);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < 2; i++) {
+        WCHAR t[160];
+        if (i == 0) swprintf(t, 160, L"macOS is starting   %d:%02d", s / 60, s % 60);
+        else swprintf(t, 160, s < 75 ? L"The desktop appears here in about a minute." : L"The first start takes several minutes: macOS lists all its apps, once.");
+        HFONT f = CreateFontW(-MulDiv(i ? 14 : 22, dpi, 96), 0, 0, 0, i ? 400 : 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), o = SelectObject(dc, f);
+        SetTextColor(dc, i ? RGB(190, 190, 195) : RGB(255, 255, 255));
+        RECT q = { r.left, MulDiv(i ? 64 : 24, dpi, 96), r.right, r.bottom };
+        DrawTextW(dc, t, -1, &q, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, o); DeleteObject(f);
+    }
+    EndPaint(h, &ps);
+    return 0;
+}
+static int desktop_there(void) {                            // an app's window in the list, written since we started
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(note_list, GetFileExInfoStandard, &a) || CompareFileTime(&a.ftLastWriteTime, &note_since) < 0) return 0;
+    FILE *f = fopen(note_list, "r");
+    if (!f) return 0;
+    char ln[512]; int there = 0;
+    while (fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\r\n")] = 0; size_t n = strlen(ln); if (n && !(n > 13 && !strcmp(ln + n - 13, "Window Server"))) there = 1; }
+    fclose(f);
+    return there;
+}
+static void note_place(void) {
+    RECT r; GetClientRect(wnd, &r); POINT p = { r.right / 2, r.bottom / 2 }; ClientToScreen(wnd, &p);
+    int dpi = dpi_of(wnd), w = MulDiv(520, dpi, 96), t = MulDiv(112, dpi, 96);
+    SetWindowPos(note, NULL, p.x - w / 2, p.y - t / 2, w, t, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void note_open(HINSTANCE me) {
+    const char *root = getenv("XNUWIN_ROOT");
+    if (!root || !*root) return;
+    snprintf(note_list, sizeof note_list, "%s\\private\\var\\run\\xnuwin-windows", root);
+    GetSystemTimeAsFileTime(&note_since); note_t0 = GetTickCount64();
+    WNDCLASSW wc = {0}; wc.lpfnWndProc = noteproc; wc.hInstance = me; wc.lpszClassName = L"xnuwin-starting"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassW(&wc);
+    note = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP | WS_DISABLED, 0, 0, 10, 10, wnd, NULL, me, NULL);
+    note_place(); ShowWindow(note, SW_SHOWNOACTIVATE);
+    SetWindowTextW(wnd, L"xnuwin: macOS is starting");
+    // started by a program that shows the progress itself: behind the other windows until the desktop is there
+    if (getenv("XNUWIN_DISPLAY_BEHIND")) SetWindowPos(wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+static void note_tick(void) {                               // each picture: the place; each second: the time, and is it over?
+    static ULONGLONG last;
+    if (!note) return;
+    note_place();
+    if (GetTickCount64() - last < 1000) return;
+    last = GetTickCount64();
+    if (desktop_there() || last - note_t0 > 40 * 60 * 1000) { DestroyWindow(note); note = NULL; SetWindowTextW(wnd, L"xnuwin"); if (getenv("XNUWIN_DISPLAY_BEHIND")) SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); return; }
+    InvalidateRect(note, NULL, FALSE);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     int32_t x, y;
     switch (m) {
@@ -409,11 +480,12 @@ int main(int argc, char **argv) {
     RegisterClassW(&wc);
     wnd = CreateWindowExW(0, wc.lpszClassName, L"xnuwin", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480,
                           NULL, NULL, wc.hInstance, NULL);
-    if (!seam_path[0]) ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    if (!seam_path[0]) { ShowWindow(wnd, SW_SHOWNOACTIVATE); if (!test) note_open(wc.hInstance); }
     else seamless_init(seam_path, hdr, view, push);
 
     // the device
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&factory), "CreateDXGIFactory2");
+    if (getenv("XNUWIN_WARP")) warp = 1;       // no graphics card: it is busy with something else
     IDXGIAdapter1 *ad = NULL;
     if (warp) CHECK(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&ad), "EnumWarpAdapter");
     else if (adapter >= 0 && IDXGIFactory4_EnumAdapters1(factory, (UINT)adapter, &ad) != S_OK) FAIL("no adapter %d\n", adapter);
@@ -454,7 +526,7 @@ int main(int argc, char **argv) {
             InterlockedIncrement64((LONG64 *)&hdr->vblank);
             seamless_tick();
         } else {
-            view_resize();
+            view_resize(); note_tick();
             WaitForSingleObjectEx(frame_wait, 1000, TRUE);
             frame(NULL);
         }
