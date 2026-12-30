@@ -3154,7 +3154,9 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
 // Readiness by kind: a pty or pipe with bytes (or a pipe whose writer is gone: end of file), the
 // console with keys or a line ready, and files, which never wait. Writes never wait long here.
 // The wait itself polls every 10 ms, interruptible by signals (a pty's queue event ends it sooner).
+static int kq_peek(struct kqueue_s *q);
 static int fd_readable(fdent *e) {
+    if (e->kind == FD_KQUEUE) return kq_peek(e->kq);
     switch (e->kind) {
     case FD_PTM: case FD_PTS: return pty_readable(e);
     case FD_PIPE: {
@@ -3380,6 +3382,7 @@ int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof) {
     }
     case FD_PTM: case FD_PTS: case FD_CONSOLE: case FD_NECP: if (fd_readable(t)) { *data = 1; return 1; } return 0;
     case FD_FSESTREAM: return (*data = fse_pending(t->priv)) > 0;
+    case FD_KQUEUE: return (*data = kq_peek(t->kq)) > 0;
     default: return 0;
     }
 }
@@ -3482,6 +3485,33 @@ static int kq_scan(kqueue_t *q, uint8_t *ev, int nev, int stride) {
         else if (k->flags & EV_DISPATCH) k->off = 1;
     }
     return c;
+}
+
+// Has the queue anything to tell (select, poll, a queue in a queue)? Looks only: nothing is taken, and the next kevent finds
+// it. It was "always" before: fseventsd's run loop has one, went round and round for it, and never came to the file changes.
+static int kq_peek(kqueue_t *q) {
+    static __declspec(thread) int deep;                    // queues in each other's
+    if (!q || deep > 3) return 0;
+    int hit = 0;
+    AcquireSRWLockExclusive(&q->l);
+    deep++;
+    for (int i = 0; i < q->n && !hit; i++) {
+        knote_t *k = &q->k[i];
+        int64_t data; int eof;
+        if (k->filter == EVFILT_VNODE_) { if (!kn_vnode(k)) kn_drop(q, i--); else hit = !k->off && k->notes; continue; }
+        if (k->off) continue;
+        if (k->filter == EVFILT_USER_) hit = k->hit;
+        else if (k->filter == EVFILT_SIGNAL_) hit = k->ident < 32 && sig_sent[k->ident] != k->sigs;
+        else if (k->filter == EVFILT_TIMER_) hit = GetTickCount64() >= k->due;
+        else if ((k->filter == EVFILT_READ_ || k->filter == EVFILT_WRITE_) && fd_get((int64_t)k->ident)) {
+            LONG moves = fd_moves((int64_t)k->ident, k->filter);
+            if (!kn_ready(k, &data, &eof)) k->armed = 1;
+            else hit = !(k->flags & EV_CLEAR) || k->armed || moves != k->moves || (eof ? ~data : data) != k->last;
+        }
+    }
+    deep--;
+    ReleaseSRWLockExclusive(&q->l);
+    return hit;
 }
 
 static int64_t do_kevent(fdent *e, const uint8_t *ch, int nch, uint8_t *ev, int nev, int64_t ms, int stride, int *err) {
