@@ -757,6 +757,26 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         int kr = sig_thread_suspend(h->msgh_remote_port, h->msgh_id == 3606);
         if (kr >= 0) { mig_error_reply(rcv, h->msgh_local_port, h->msgh_id, kr); return 1; }
     }
+    // thread_get_state (3603) of one of our own threads: x86_THREAD_STATE64 (4), or x86_THREAD_STATE (7: the same behind its
+    // flavor and count). JavaScriptCore asks it of every other thread that runs scripts, and aborts when it fails.
+    if (h->msgh_id == 3603 && (option & MACH_SEND_MSG) && (option & MACH_RCV_MSG) && send_size >= 40 && rcv_size >= 40) {
+        extern int sig_thread_state(uint32_t port, uint64_t out[21]);
+        int flavor = *(const int32_t *)(msg + 32); uint32_t want = *(const uint32_t *)(msg + 36), n = flavor == 7 ? 44 : 42, reply_port = h->msgh_local_port;
+        uint64_t st[21];
+        int kr = sig_thread_state(h->msgh_remote_port, st);
+        if (kr >= 0) {
+            if (!kr && ((flavor != 4 && flavor != 7) || want < n || rcv_size < 40 + 4 * n)) kr = 4;   // KERN_INVALID_ARGUMENT
+            mig_error_reply(rcv, reply_port, 3603, kr);
+            if (!kr) {
+                uint32_t *o = (uint32_t *)(rcv + 36);
+                *o++ = n;
+                if (flavor == 7) { *o++ = 4; *o++ = 42; }
+                memcpy(o, st, sizeof st);
+                ((mach_msg_header_t *)rcv)->msgh_size = 40 + 4 * n;
+            }
+            return 1;
+        }
+    }
     // thread_set_exception_ports (3613) on one of our own threads: accepted, as task_set_exception_ports is by the
     // server (exceptions aren't delivered as Mach messages here; signals are). JavaScriptCore registers each thread
     // that runs JavaScript (WTF::registerThreadForMachExceptionHandling) and crashes when it fails: WebContent.
