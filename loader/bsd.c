@@ -1968,7 +1968,7 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     if (!strcmp(name, "hw.machine")) return sysctl_str(old, oldlenp, "x86_64");
     // a real Intel Mac that macOS 15 supports (the registry's platform device says the same, server/iokit.c): what is
     // known per model (its icon, Finder's "Locations" computer item; LaunchServices' model code) was "?" for xnuwin1,1
-    if (!strcmp(name, "hw.model")) return sysctl_str(old, oldlenp, "iMac20,1");
+    if (!strcmp(name, "hw.model") || !strcmp(name, "hw.product")) return sysctl_str(old, oldlenp, "iMac20,1");
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") || !strcmp(name, "hw.logicalcpu") ||
         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.logicalcpu_max") || !strcmp(name, "hw.physicalcpu_max"))
         return sysctl_int(old, oldlenp, si.dwNumberOfProcessors, 4);
@@ -2157,30 +2157,50 @@ static int exec_held(const char *real) {
     return 86;
 }
 
-// EBADARCH (86) for a Mach-O with no x86_64 code (arm64e only), as on an Intel Mac; 0 otherwise
-// (x86_64, a fat file with an x86_64 slice, or not a Mach-O at all: a #! script)
-static int exec_arch(const char *real, const char *wp) {
-    uint8_t h[4096];
+// EBADARCH (86) for a Mach-O with no x86_64 code (arm64e only), as on an Intel Mac, and for one whose x86_64 code is
+// encrypted (__TEXT is SG_PROTECTED_VERSION_1: loginwindow, SystemUIServer), which only Apple's kernel can run: started, it
+// ran into scrambled code and crashed, and launchd tried it again. 0 otherwise (also not a Mach-O at all: a #! script).
+static DWORD exec_read(const char *real, const char *wp, uint64_t off, uint8_t *h, DWORD n) {
     DWORD got = 0;
     HANDLE f = ld_path_exists(wp) ? ld_open_file(wp) : INVALID_HANDLE_VALUE;
-    if (f != INVALID_HANDLE_VALUE) { ReadFile(f, h, sizeof h, &got, NULL); CloseHandle(f); }
-    else {
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER o; o.QuadPart = (LONGLONG)off;
+        if (!SetFilePointerEx(f, o, NULL, FILE_BEGIN) || !ReadFile(f, h, n, &got, NULL)) got = 0;
+        CloseHandle(f);
+    } else {
         uint64_t size = 0;
         const uint8_t *b = vfs_slurp(real, &size);
-        if (!b) return 0;
-        got = (DWORD)(size < sizeof h ? size : sizeof h);
-        memcpy(h, b, got);
+        if (!b || off >= size) return 0;
+        got = (DWORD)(size - off < n ? size - off : n);
+        memcpy(h, b + off, got);
     }
+    return got;
+}
+static int exec_arch(const char *real, const char *wp) {
+    uint8_t h[4096];
+    DWORD got = exec_read(real, wp, 0, h, sizeof h);
     if (got < 8) return 0;
-    uint32_t magic; memcpy(&magic, h, 4);
-    if (magic == 0xFEEDFACF) { uint32_t cpu; memcpy(&cpu, h + 4, 4); return cpu == 0x01000007 ? 0 : 86; }
+    uint32_t magic, cpu; memcpy(&magic, h, 4);
     if (magic == 0xBEBAFECA) {          // fat (big-endian): an x86_64 slice?
-        uint32_t n = (uint32_t)h[4] << 24 | h[5] << 16 | h[6] << 8 | h[7];
-        for (uint32_t i = 0; i < n && 8 + 20 * (i + 1) <= got; i++) {
+        uint32_t n = (uint32_t)h[4] << 24 | h[5] << 16 | h[6] << 8 | h[7], off = 0;
+        for (uint32_t i = 0; i < n && !off && 8 + 20 * (i + 1) <= got; i++) {
             const uint8_t *a = h + 8 + 20 * i;
-            if (((uint32_t)a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3]) == 0x01000007) return 0;
+            if (((uint32_t)a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3]) == 0x01000007) off = (uint32_t)a[8] << 24 | a[9] << 16 | a[10] << 8 | a[11];
         }
-        return 86;
+        if (!off) return 86;
+        got = exec_read(real, wp, off, h, sizeof h);
+        if (got < 8) return 0;
+        memcpy(&magic, h, 4);
+    }
+    if (magic != 0xFEEDFACF) return 0;
+    memcpy(&cpu, h + 4, 4);
+    if (cpu != 0x01000007) return 86;
+    uint32_t ncmds = 0; if (got >= 32) memcpy(&ncmds, h + 16, 4);
+    for (uint32_t i = 0, o = 32; i < ncmds && o + 72 <= got; i++) {
+        uint32_t cmd, len, flags; memcpy(&cmd, h + o, 4); memcpy(&len, h + o + 4, 4); memcpy(&flags, h + o + 68, 4);
+        if (cmd == 0x19 && !strcmp((const char *)h + o + 8, "__TEXT")) return flags & 8 ? 86 : 0;
+        if (len < 8) break;
+        o += len;
     }
     return 0;
 }
