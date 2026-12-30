@@ -2005,6 +2005,29 @@ const char *bsd_syscall_name(int n);
 const char *mach_trap_name(int n);
 
 static FILE *strace_f;                 // stderr, or this process's file in XNUWIN_STRACE_DIR
+static const char *strace_time(void) { // ...t: the time first, h:m:s.ms
+    static __declspec(thread) char b[20];
+    if (!strchr(getenv("XNUWIN_STRACE"), 't')) return "";
+    SYSTEMTIME t; GetLocalTime(&t);
+    snprintf(b, sizeof b, "%02u:%02u:%02u.%03u ", t.wHour & 31u, t.wMinute & 63u, t.wSecond & 63u, t.wMilliseconds % 1000u);
+    return b;
+}
+// strace.txt beside xnuwin.exe: the same three settings, a line each (options, ONLY, DIR), for programs started from now on.
+// A daemon can be traced that way without starting the Mac again.
+static void strace_file(void) {
+    char fn[LD_PATH], ln[3][512] = { "", "", "" };
+    DWORD n = GetModuleFileNameA(NULL, fn, MAX_PATH);
+    while (n && fn[n - 1] != '\\') n--;
+    if (n + 12 > sizeof fn) return;
+    strcpy(fn + n, "strace.txt");
+    if (getenv("XNUWIN_STRACE") || GetFileAttributesA(fn) == INVALID_FILE_ATTRIBUTES) return;
+    FILE *f = fopen(fn, "r");
+    if (!f) return;
+    for (int i = 0; i < 3 && fgets(ln[i], sizeof ln[i], f); i++) ln[i][strcspn(ln[i], "\r\n")] = 0;
+    fclose(f);
+    if (!ln[0][0]) return;
+    _putenv_s("XNUWIN_STRACE", ln[0]); _putenv_s("XNUWIN_STRACE_ONLY", ln[1]); _putenv_s("XNUWIN_STRACE_DIR", ln[2]);
+}
 static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, sysret r) {
     const char *name = cls == SYSCALL_CLASS_UNIX ? bsd_syscall_name((int)n)
                      : cls == SYSCALL_CLASS_MACH ? mach_trap_name((int)n)
@@ -2036,12 +2059,20 @@ static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_
                  m2 ? strrchr(m2, '/') + 1 : "?", (unsigned long long)o2);
     }
     if (cls == SYSCALL_CLASS_UNIX && r.err)
-        fprintf(strace_f, "[strace %lu] %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s = -1 errno %lld\n", GetCurrentThreadId(), kind,
+        fprintf(strace_f, "%s[strace %lu] %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s = -1 errno %lld\n", strace_time(), GetCurrentThreadId(), kind,
                 name, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)a4, s1, (long long)r.val);
     else
-        fprintf(strace_f, "[strace %lu] %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s = 0x%llx\n", GetCurrentThreadId(), kind,
+        fprintf(strace_f, "%s[strace %lu] %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s = 0x%llx\n", strace_time(), GetCurrentThreadId(), kind,
                 name, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)a4, s1,
                 (unsigned long long)r.val);
+    if (cls != SYSCALL_CLASS_UNIX) return;
+    if (n == 461 || n == 220 || n == 228 || n == 476) {   // getattrlist...: which file, which attributes, the answer's bytes
+        const uint32_t *al = (const uint32_t *)(n == 476 ? a3 : a2), *b = (const uint32_t *)(n == 476 ? a4 : a3);
+        char l[1400]; size_t o = 0;
+        o += (size_t)snprintf(l + o, sizeof l - o, "    %.300s ask %x %x %x %x %x:", n == 220 ? (const char *)a1 : n == 476 ? (const char *)a2 : "", al[1], al[2], al[3], al[4], al[5]);
+        if (!r.err && (n != 461 || r.val > 0)) for (uint32_t i = 0; i < 100 && (n == 461 || i < b[0] / 4); i++) o += (size_t)snprintf(l + o, sizeof l - o, " %x", b[i]);
+        fprintf(strace_f, "%s\n", l);
+    } else if (n == 427 && !r.err) fprintf(strace_f, "    is \"%.300s\"\n", (const char *)a1);      // fsgetpath
 }
 
 
@@ -2190,7 +2221,7 @@ sysret darwin_syscall(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
     if (strace && getenv("XNUWIN_STRACE")[0] == '2') {     // ...2: each call as it starts too (one that never returns shows)
         const char *p = cls == SYSCALL_CLASS_UNIX && (n == 5 || n == 398 || n == 338 || n == 340) ? (const char *)a1
                       : cls == SYSCALL_CLASS_UNIX && (n == 463 || n == 464 || n == 469 || n == 470) ? (const char *)a2 : "";
-        fprintf(strace_f, "[strace %lu] enter %u.%u rsp %p (0x%llx, 0x%llx, 0x%llx) %.160s\n", GetCurrentThreadId(), cls, n, __builtin_frame_address(0),
+        fprintf(strace_f, "%s[strace %lu] enter %u.%u rsp %p (0x%llx, 0x%llx, 0x%llx) %.160s\n", strace_time(), GetCurrentThreadId(), cls, n, __builtin_frame_address(0),
                 (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, p);
     }
     if (strace && cls == SYSCALL_CLASS_UNIX && (n == 1 || n == 361))   // these never return
@@ -2282,6 +2313,7 @@ sysret darwin_syscall(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
 }
 
 void kern_init(void) {
+    strace_file();
     strace = getenv("XNUWIN_STRACE") != NULL;
     // XNUWIN_STRACE=f: only fork children (the command line says --fork)
     if (strace && getenv("XNUWIN_STRACE")[0] == 'f' && !strstr(GetCommandLineA(), " --fork ")) strace = 0;

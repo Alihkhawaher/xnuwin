@@ -451,8 +451,15 @@ static int map_region(uint32_t nfiles, HANDLE parent) {
             ? pMapViewOfFile3((HANDLE)g->section, GetCurrentProcess(), (void *)g->addr, g->offset, size, 0, g->exec ? PAGE_EXECUTE_READ : PAGE_READONLY, NULL, 0)
             : MapViewOfFileEx((HANDLE)g->section, access, (DWORD)(g->offset >> 32), (DWORD)g->offset, size, (void *)g->addr);
         if (p != (void *)g->addr) {
-            LOG("shared region: cannot map 0x%llx..0x%llx (error %lu): is something of Windows' there?\n",
-                (unsigned long long)g->addr, (unsigned long long)(g->addr + g->size), GetLastError());
+            DWORD err = GetLastError();
+            LOG("shared region: cannot map 0x%llx..0x%llx (error %lu)\n", (unsigned long long)g->addr, (unsigned long long)(g->addr + g->size), err);
+            MEMORY_BASIC_INFORMATION mi;               // what of Windows' is there
+            for (uint64_t q = g->addr; q < g->addr + g->size && VirtualQuery((void *)(uintptr_t)q, &mi, sizeof mi); q = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize) {
+                char what[MAX_PATH] = "?";
+                if (mi.State == MEM_FREE || mi.BaseAddress != mi.AllocationBase) continue;
+                GetModuleFileNameA((HMODULE)mi.AllocationBase, what, sizeof what);
+                LOG("  0x%llx: %s (type 0x%lx, %llu KB)\n", (unsigned long long)(uintptr_t)mi.BaseAddress, what, mi.Type, (unsigned long long)mi.RegionSize >> 10);
+            }
             ngroups = k; unmap_all(); return -1;
         }
     }

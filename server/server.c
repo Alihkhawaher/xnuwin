@@ -1077,7 +1077,7 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             if (map2 && tt->proc && off + size <= me->me_size)
                 v = map2(me->section, tt->proc, base, (flags & 1) || !addr ? NULL : (PVOID)(uintptr_t)(addr - lead), (SIZE_T)(size + lead), 0,
                          (cur & 2) ? PAGE_READWRITE : PAGE_READONLY, 0xffffffffu);
-            if (!v) { VLOG("pid %lu: mach_vm_map into pid %lu failed (error %lu)\n", t->pid, tt->pid, GetLastError()); r = reply_simple(id, 3); break; }   // KERN_NO_SPACE
+            if (!v) { LOG("pid %lu: mach_vm_map into pid %lu failed (error %lu; address 0x%llx, flags 0x%x, offset 0x%llx, size 0x%llx of 0x%llx, process %p)\n", t->pid, tt->pid, GetLastError(), (unsigned long long)addr, flags, (unsigned long long)off, (unsigned long long)size, (unsigned long long)me->me_size, (void *)tt->proc); r = reply_simple(id, 3); break; }   // KERN_NO_SPACE
             r = reply_simple(id, KERN_SUCCESS);                              // NDR, RetCode, address
             r->data = realloc(r->data, 44);
             uint64_t got = (uint64_t)(uintptr_t)v + lead;
@@ -1373,7 +1373,10 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
         break;
     case KO_TASKTOKEN:                 // task_identity_token_get_task_port(token, flavor) -> the task's port
         if (id == 3458 && kp->ko_task && !kp->ko_task->dead) r = reply_port(id, (right){ kp->ko_task->self, PORT_SEND });
-        else r = reply_simple(id, id == 3458 ? KERN_INVALID_ARGUMENT : MIG_BAD_ID);
+        else {
+            LOG("pid %lu: identity token of pid %lu (%s): no task port from it (request %d)\n", t->pid, kp->ko_task ? kp->ko_task->pid : 0, !kp->ko_task ? "none" : kp->ko_task->dead ? "ended" : "running", id);
+            r = reply_simple(id, id == 3458 ? KERN_INVALID_ARGUMENT : MIG_BAD_ID);
+        }
         break;
     case KO_IOMAIN: case KO_IOOBJECT: case KO_IOITER: case KO_IOCONNECT:
         r = iokit_server(t, kp, m);
