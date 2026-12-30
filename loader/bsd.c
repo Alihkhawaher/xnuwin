@@ -108,6 +108,32 @@ static void audit_change(uint32_t auid, uint32_t asid) {
     if (server_call(blk(), OP_AUDIT, a, 3, NULL, 0, o, NULL, NULL)) return;
     bsd_audit_set(auid, (uint32_t)o[0]);
 }
+// Who answers for a process (libquarantine's responsibility_get_...): the app whose name a consent question carries. It is the process
+// launchd started: the program itself, or for a command the app it came from (Terminal). Not kept: what an XPC service says of itself
+// (responsibility_set_...). Left unanswered with "yes", tccd took a pid from its own stack, and refused the microphone without asking.
+//   0xb4 {pid, &pid, &unique id, &length, path}     0xb6 {pid, its version, audit token, &length, path}; what length holds before is
+//   the caller's pointer to it (as libquarantine passes it)
+int responsible_ask(int64_t call, const uint64_t *x) {
+    uint64_t a[1] = { (uint32_t)x[0] }, o[4] = { 0 }, up[4]; uint8_t *path = NULL, *upath; uint32_t n = 0, un, pid = (uint32_t)x[0];
+    if (server_call(blk(), OP_PROC_INFO, a, 1, NULL, 0, o, &path, &n)) { free(path); return 3; }      // ESRCH
+    for (int i = 0; i < 64 && (uint32_t)o[0] > 1; i++) {
+        a[0] = (uint32_t)o[0]; upath = NULL; un = 0;
+        if (server_call(blk(), OP_PROC_INFO, a, 1, NULL, 0, up, &upath, &un)) { free(upath); break; }  // its parent ended
+        free(path); path = upath; n = un; memcpy(o, up, sizeof o); pid = (uint32_t)a[0];
+    }
+    if (call == 0xb4) { if (x[1]) *(int32_t *)x[1] = (int32_t)pid; if (x[2]) *(uint64_t *)x[2] = pid; }
+    else if (x[2]) {
+        uint64_t q[3] = { 7, pid, 0 }, s[4] = { 100000, 0xffffffffu }; server_call(blk(), OP_AUDIT, q, 3, NULL, 0, s, NULL, NULL);
+        uint32_t uid = (uint32_t)o[1], gid = uid ? 20 : 0, t[8] = { (uint32_t)s[1], uid, gid, uid, gid, pid, (uint32_t)s[0], 1 };
+        memcpy((void *)x[2], t, sizeof t);
+    }
+    if (x[3] && x[4]) {
+        uint64_t *len = (uint64_t *)x[3], room = *len > 0x100000 && readable_mem((void *)*len, 8) ? *(uint64_t *)*len : *len;
+        if (n + 1 > room) { free(path); return 34; }                   // ERANGE
+        memcpy((void *)x[4], path, n); ((char *)x[4])[n] = 0; *len = n + 1;
+    }
+    free(path); return 0;
+}
 #define SHM_MAX (1u << 20)             // a shared memory object's section (shm_open): 1 MB
 static int shm_name(const char *name, char *sec, size_t n) {   // its Windows name; 0 for an empty one
     DWORD session = 0;
@@ -4656,6 +4682,17 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             memset(ai, 0, 36);
             *(uint32_t *)ai = (uint32_t)o[1];
             *(uint64_t *)(ai + 40) = audit_flags((uint32_t)o[1]);
+        }
+        // A_GETPINFO_ADDR (28): a process's (auditpinfo_addr: pid, auid, mask, termid, asid at 40, flags at 48). tccd asks whether
+        // the app that wants the microphone has the screen; left empty it was a background program: refused without a question
+        if (a1 == 28) {
+            if (!a2 || a3 < 56) { *err = D_EINVAL; return 1; }
+            uint64_t q[3] = { 7, *(const uint32_t *)a2, 0 }, o[4] = { 0 };
+            if (server_call(blk(), OP_AUDIT, q, 3, NULL, 0, o, NULL, NULL)) { *err = 3; return 1; }   // ESRCH
+            uint8_t *ai = (uint8_t *)a2;
+            memset(ai + 4, 0, 52);
+            *(uint32_t *)(ai + 4) = (uint32_t)o[1]; *(uint32_t *)(ai + 40) = (uint32_t)o[0];
+            *(uint64_t *)(ai + 48) = audit_flags((uint32_t)o[1]);
         }
         return 1;
     case 353: if (a1) *(uint32_t *)a1 = audit_auid(); return 1;   // getauid

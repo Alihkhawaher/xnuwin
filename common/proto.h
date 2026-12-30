@@ -65,7 +65,7 @@ enum {
                            //   pid (0: this task), a[2] the flags or dirty bit -> o[0] (get) its flags
     OP_AUDIT,              // audit sessions: a[0] 0 set this task's (a[1] auid, a[2] asid; asid -1: a new session) -> o[0] asid;
                            //   1 the port of session a[1] (0: this task's) -> o[0] a send right; 2 join the session of port a[1]
-                           //   -> o[0] asid, o[1] its auid
+                           //   -> o[0] asid, o[1] its auid; 7 the process with macOS pid a[1] -> o[0] its asid, o[1] its auid
     OP_PROGRAM_HELD,       // exec/posix_spawn: payload a program's macOS path -> ret 1 when it is held for crashing in a
                            //   loop (server.c, "crash loops"): the exec fails with EBADARCH, and launchd gives the job up
     OP_PORT_SET_CONTEXT,   // a[0] name (a receive right), a[1] context (mach_port_construct's MPO_CONTEXT_AS_GUARD)

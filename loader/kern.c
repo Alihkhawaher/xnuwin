@@ -16,6 +16,7 @@
 #include "xnuwin.h"
 #include "mem.h"
 #include "../common/proto.h"
+int responsible_ask(int64_t call, const uint64_t *x);          // bsd.c
 
 // ---- Darwin constants --------------------------------------------------------
 #define SYSCALL_CLASS_MACH    1
@@ -271,7 +272,7 @@ static int sip_denies_write(const char *p) {
     return (under(p, "/System") && !under(p, "/System/Volumes")) || under(p, "/bin") || under(p, "/sbin") ||
            (under(p, "/usr") && !under(p, "/usr/local"));
 }
-static int readable_mem(const void *p, size_t n) {
+int readable_mem(const void *p, size_t n) {
     MEMORY_BASIC_INFORMATION m;
     if (p) mem_prepare((uint64_t)p, n ? n : 1, 0);        // a lazy page not touched yet is readable (zeros): mem.c
     if (!p || !VirtualQuery(p, &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
@@ -1474,6 +1475,12 @@ int hostcall_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t *va
 
 static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6) {
     sysret r = { 0, 0 };
+    if (n == 545) {                    // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, size): proc_info about
+        // the process an audit token names, not one that got its pid since (proc_pidpath_audittoken: tccd finds the app that
+        // asks for the microphone so, and refused every one, without a question). An idversion is 1 here, a unique id the pid.
+        if (((a4 & 1) && a5 != 1) || ((a4 & 2) && a5 != (int64_t)(uint32_t)a2)) { r.val = 3; r.err = 1; return r; }   // ESRCH
+        n = 336; a4 = a6; a5 = (int64_t)b->gate_frame[3]; a6 = (int64_t)(int32_t)b->gate_frame[4];
+    }
     {   // signals: signal.c; files, identity, limits, sysctl: bsd.c
         int64_t v = 0; int e = 0;
         extern int psynch_syscall(swapblk *, uint32_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int *);
@@ -1732,7 +1739,8 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
             r.val = 0; break;
         }
         // Quarantine: nothing is quarantined, so its calls (cfprefsd turning quarantine off for
-        // itself, and exiting if that fails) succeed and change nothing
+        // itself, and exiting if that fails) succeed and change nothing. Two are questions: who is responsible for a process
+        if (a1 && a3 && (a2 == 0xb4 || a2 == 0xb6) && !strcmp((const char *)a1, "Quarantine")) { int e = responsible_ask(a2, (const uint64_t *)a3); if (e) FAIL(e); r.val = 0; break; }
         if (a1 && !strcmp((const char *)a1, "Quarantine")) { r.val = 0; break; }        FAIL(D_ENOSYS);
     default:
         { static unsigned char seen[600]; if (n >= 600 || !seen[n]++) VLOG("unimplemented BSD syscall %u\n", n); }

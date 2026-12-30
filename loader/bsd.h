@@ -133,6 +133,8 @@ void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packe
 
 // procs.c: other processes (ps, top)
 int procs_sysctl(const int *mib, unsigned n, void *old, size_t *oldlenp, int *r);   // 1: handled
+int responsible_ask(int64_t call, const uint64_t *x);        // libquarantine's questions: 0 or an errno
+int readable_mem(const void *p, size_t n);
 int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);   // 1: handled
 int procs_members(int32_t pgid, int32_t *pids, int max, int *orphaned);   // the group's processes: how many; orphaned:
                                          // no parent in the session outside the group (no shell would let it go on)

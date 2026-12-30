@@ -1866,6 +1866,11 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 r.o[0] = q->a[1]; r.o[1] = s ? s->auid : 0xffffffffu;
             } else if (q->a[0] == 3) { // this task's, as its parent or launchd set it up (a process at its start)
                 r.o[0] = t->asid; r.o[1] = t->auid; r.o[2] = (uint64_t)t->auid_set;
+            } else if (q->a[0] == 7) { // another process's, by its macOS pid (auditon A_GETPINFO_ADDR)
+                task *w = NULL;
+                for (task *o = tasks; o; o = o->next) if (!o->dead && (o->mac_pid ? o->mac_pid : o->pid / 4) == (DWORD)q->a[1] && (!w || o->seq > w->seq)) w = o;
+                if (!w) { r.ret = KERN_INVALID_ARGUMENT; break; }
+                r.o[0] = w->asid; r.o[1] = w->auid_set ? w->auid : 0xffffffffu;
             } else if (q->a[0] == 5) { // the default session (a forked child of a process in it, at its start)
                 t->asid = 0; t->auid_set = 0;
                 r.o[0] = 0;
