@@ -414,6 +414,7 @@ static void *vm_alloc(void *want, uint64_t size, DWORD prot, int lazy) {
 static void *vm_alloc_over(void *want, uint64_t size, DWORD prot, int lazy) {
     MEMORY_BASIC_INFORMATION m;
     size = (size + 0xFFF) & ~0xFFFull;
+    vm_late_wait((uint64_t)want, size);
     if (!VirtualQuery(want, &m, sizeof m) || m.State == MEM_FREE) return vm_alloc(want, size, prot, lazy);
     if (m.Type == MEM_MAPPED && bsd_fview_private((uint64_t)want, size) < 0) return NULL;   // over a file's view: not into the file
     void *p = VirtualAlloc(want, size, MEM_COMMIT, PAGE_READWRITE);
@@ -504,6 +505,7 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
     // 4 GB of Windows commit for it at start. (cur_prot 0 is not "none" here: callers pass it for the default,
     // read-write; CoreAnimation's image buffers, made shared memory at once, broke when they were only reserved.)
     int none = size >= (256ull << 20);
+    if (!(flags & VM_FLAGS_ANYWHERE)) vm_late_wait(*addrp, size);
     if (((uint32_t)flags >> 24) == VM_MEMORY_GENEALOGY && mask <= 0xFFFF) {   // to be shared: a section (see above)
         uint64_t sz = (size + 0xFFF) & ~0xFFFull;
         big_section("mach_vm_map (to be shared)", sz);
@@ -1072,9 +1074,77 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
     return 1;
 }
 
+// A thread that ends wakes the one that joins it (ulock_wake), and that one frees its pthread, TSD and all, while the first
+// is still on its way back from that call or in its last one, bsdthread_terminate. XNU touches a TSD no more then, but we
+// swap it at every call. So the pages of a living thread's TSD are freed when that thread is gone, what is around them at once.
+// One word for each thread: its TSD's address, and in the low bits which of the TSD's pages are to go. No lock: threads get suspended.
+typedef struct lates { volatile LONG64 w[1022]; volatile LONG top; struct lates *volatile next; } lates;
+static lates late;
+static int vm_free_now(uint64_t addr, uint64_t size);
+static int vm_free(uint64_t addr, uint64_t size);
+static volatile LONG64 *late_add(uint64_t tsd) {
+    for (lates *c = &late;; c = c->next) {
+        for (int i = 0; i < 1022; i++)
+            if (!c->w[i] && !InterlockedCompareExchange64(&c->w[i], (LONG64)tsd, 0)) {
+                for (LONG t = c->top; t <= i; t = c->top) InterlockedCompareExchange(&c->top, i + 1, t);
+                return &c->w[i];
+            }
+        if (c->next) continue;
+        lates *n = VirtualAlloc(NULL, sizeof *n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!n) return NULL;
+        if (InterlockedCompareExchangePointer((void *volatile *)&c->next, n, NULL)) VirtualFree(n, 0, MEM_RELEASE);
+    }
+}
+#define LATE_FIRST(t) ((t) & ~0xFFFull)
+#define LATE_END(t) ((((t) & ~7ull) + TSD_SLOTS * 8 + 0xFFF) & ~0xFFFull)      // three pages at most
+static LONG64 late_bits(uint64_t t, uint64_t addr, uint64_t end) {
+    LONG64 m = 0;
+    for (uint64_t p = LATE_FIRST(t), k = 0; p < LATE_END(t); p += 0x1000, k++) if (p + 0x1000 > addr && p < end) m |= 1 << k;
+    return m;
+}
+static int late_free(uint64_t addr, uint64_t size) {   // 1: done, but for the pages a living thread's TSD is in: they go with it
+    uint64_t end = addr + size;
+    for (lates *c = &late; c; c = c->next)
+        for (int i = 0; i < c->top; i++)
+            for (;;) {
+                LONG64 w = c->w[i], m = w ? late_bits((uint64_t)w, addr, end) : 0;
+                if (!m) break;
+                if (InterlockedCompareExchange64(&c->w[i], w | m, w) != w) continue;
+                MEMORY_BASIC_INFORMATION q;
+                if (VirtualQuery((void *)addr, &q, sizeof q) && q.Type == MEM_MAPPED) return 1;    // a view goes only whole: it stays
+                if (addr < LATE_FIRST((uint64_t)w)) vm_free(addr, LATE_FIRST((uint64_t)w) - addr);
+                if (end > LATE_END((uint64_t)w)) vm_free(LATE_END((uint64_t)w), end - LATE_END((uint64_t)w));
+                return 1;
+            }
+    return 0;
+}
+static void late_end(volatile LONG64 *at) {            // the thread is off its macOS stack and TSD
+    for (LONG64 done = 0;;) {
+        LONG64 w = *at, m = w & 7 & ~done;
+        if (m == late_bits((uint64_t)w, 0, ~0ull)) vm_free_now(LATE_FIRST((uint64_t)w), LATE_END((uint64_t)w) - LATE_FIRST((uint64_t)w));
+        else for (int k = 0; k < 3; k++) if (m & (1 << k)) vm_free_now(LATE_FIRST((uint64_t)w) + k * 0x1000, 0x1000);
+        done |= m;
+        if (InterlockedCompareExchange64(at, 0, w) == w) return;
+    }
+}
+// something new is put at a fixed address where such pages may wait: their thread is as good as gone, so for a moment we
+// wait for it. If it stays (100 ms), the pages are the new owner's: not freed later. A fork's child has no such list: it is a
+// new process, and only the forking thread is in it.
+void vm_late_wait(uint64_t addr, uint64_t size) {
+    uint64_t since = 0;
+    for (lates *c = &late; c; c = c->next)
+        for (int i = 0; i < c->top; i++)
+            for (int n = 0;; n++) {
+                LONG64 w = c->w[i];
+                if (!(w & 7) || !(w & 7 & late_bits((uint64_t)w, addr, addr + size))) break;
+                if (!since) since = GetTickCount64();
+                if (blk()->late != &c->w[i] && GetTickCount64() - since < 100) { Sleep(n < 100 ? 0 : 1); continue; }
+                if (InterlockedCompareExchange64(&c->w[i], w & ~7ll, w) == w) break;
+            }
+}
 // Windows can only release whole allocations; anything else is decommitted.
 // (Later: placeholders via VirtualAlloc2 for exact Mach VM semantics.)
-static int vm_free(uint64_t addr, uint64_t size) {
+static int vm_free_now(uint64_t addr, uint64_t size) {
     // nothing to free, as in XNU. (VirtualFree with size 0 decommits the whole region: WindowServer's reply with an
     // empty out-of-line datagram buffer, sent with "deallocate", took its live buffer away and it aborted.)
     if (!size) return 1;
@@ -1094,6 +1164,7 @@ static int vm_free(uint64_t addr, uint64_t size) {
     if (addr == base && addr + size >= end) { mem_untrack(addr); return VirtualFree((void *)addr, 0, MEM_RELEASE); }
     return VirtualFree((void *)addr, size, MEM_DECOMMIT);
 }
+static int vm_free(uint64_t addr, uint64_t size) { return (size && late_free(addr, size)) || vm_free_now(addr, size); }
 
 // debugging: XNUWIN_MSGDUMP=1, every message sent and received, as hex and text (XPC: the keys show);
 // XNUWIN_MSGDUMP=<text>: only in processes whose command line holds the text
@@ -1418,6 +1489,7 @@ static DWORD WINAPI mac_thread_main(LPVOID param) {
         // runs: libpthread reads it as the rwlock owner id, and a new thread that saw 0 there took a write lock
         // granted by the kernel (owner 0) for its own: EDEADLK, then an unlock of a lock it never held
         b->mac[-1] = GetCurrentThreadId();             // what thread_selfid returns
+        b->late = late_add((uint64_t)b->mac);          // not freed before this thread is gone (vm_free)
     }
     swap_track_mac(b);                                 // libpthread filled the new thread's tsd[]
 
@@ -1456,6 +1528,7 @@ static DWORD WINAPI mac_thread_main(LPVOID param) {
 
 static void thread_exit_finish(void *arg) {
     swapblk *b = arg;                  // now on the Windows stack, TEB is Windows-shaped
+    if (b->late) late_end(b->late);    // its TSD may go now
     if (b->free_size) vm_free(b->free_addr, b->free_size);
     sig_thread_detach(b);
     CloseHandle(b->pipe);

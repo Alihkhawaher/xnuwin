@@ -57,6 +57,7 @@ typedef struct swapblk {
     uint64_t orig_stack_base, orig_stack_limit;  // Windows stack, restored before exit
     uint64_t exit_rsp;                 // Windows stack position to finish thread exit on
     uint64_t free_addr, free_size;     // macOS stack to release at exit
+    volatile LONG64 *late;             // where its TSD is noted (kern.c, late_add)
     HANDLE pipe;                       // this thread's connection to xnuwin-server
     // Per-thread syscall state. Kept here, not in __thread variables: MinGW's
     // thread-locals go through TEB+0x58, which holds a macOS TSD slot whenever

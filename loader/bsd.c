@@ -5271,6 +5271,7 @@ int bsd_mmap_file(int64_t fd, uint64_t addr, uint64_t len, int prot, int flags, 
     uint64_t t0 = prof_now();
     uint64_t sz = (len + 0xFFF) & ~0xFFFull;
     uint8_t *p;
+    if (flags & 0x10) vm_late_wait(addr, sz);
     static int views = -1;             // XNUWIN_FILE_VIEWS=0: copies, as before
     if (views < 0) { const char *v = getenv("XNUWIN_FILE_VIEWS"); views = !v || strcmp(v, "0"); }
     if (views && e->kind == FD_VFS && e->vn && !(prot & 6) && !(flags & 0x10) && !((uint64_t)off & 0xFFF)) {   // read only: a view

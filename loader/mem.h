@@ -14,6 +14,7 @@ void mem_prepare(uint64_t addr, uint64_t len, int write);   // Windows itself is
 void mem_commit_range(uint64_t addr, uint64_t len);        // mprotect: commit a lazy region's pages there first
 int mem_protect_none(uint64_t addr, uint64_t len);   // to no access: committed pages only, reserved ones stay so
 void mem_untrack(uint64_t addr);
+void vm_late_wait(uint64_t addr, uint64_t size);     // kern.c: before something new is put at a fixed address
 void mem_release_all(void);            // execve: free the old image's memory (other threads stopped)
 int mem_snapshot(mregion *out, int max);
 // Memory that is freed to be mapped again in its place (kern.c, private memory becoming shared) holds place_lk; every
