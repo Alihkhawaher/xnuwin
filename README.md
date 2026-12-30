@@ -1,147 +1,121 @@
-# xnuwin
+# macOS Sequoia's desktop on Windows, without a virtual machine
 
-> **This is a fork of [xnuwin](https://github.com/xnuwin/xnuwin) with many changes, not an official release.** The idea and the
-> project are its author's; the changes are offered there as [pull requests](https://github.com/xnuwin/xnuwin/pulls?q=is%3Apr+author%3Aalihkhawaher).
-> New here: the whole desktop in one window, with sound and OpenGL on the PC's graphics card. Start with
-> **[docs/desktop.md](docs/desktop.md)**; downloads are under [Releases](https://github.com/alihkhawaher/xnuwin/releases).
+[![Moving pictures from the film: Finder, YouTube in Safari, QuickTime Player and a 3D game on the macOS desktop, on Windows](docs/images/desktop-film.webp)](https://github.com/alihkhawaher/xnuwin/releases/download/v0.2.0-desktop.1/macos-showcase.mp4)
 
-Run unmodified x86_64 macOS programs on Windows, natively, with no virtual machine. xnuwin does for each macOS
-process what Apple's XNU kernel would do (its system calls, Mach IPC, memory, signals) and leaves everything else to
-Apple's own code: dyld, libSystem, the frameworks, launchd, WindowServer. Each macOS window can be its own Windows
-window.
+**[Watch the whole film](https://github.com/alihkhawaher/xnuwin/releases/download/v0.2.0-desktop.1/macos-showcase.mp4)** (2 minutes, Full HD, with sound) ·
+**[Download](https://github.com/alihkhawaher/xnuwin/releases/latest)** ·
+**[Guide](docs/desktop.md)**
 
-You bring macOS Sequoia's installer from Apple; xnuwin builds a macOS root from it and runs it. No Apple file is in
-this repository or needed to build it.
+Apple's own desktop in a window on a Windows PC. Each Mac program runs on Windows as a program of its own, directly on the processor.
 
-![Safari on Windows under xnuwin, showing Wikipedia's article on Darwin](docs/images/safari.png)
+This is a fork of **[xnuwin](https://github.com/xnuwin/xnuwin)**, an open source project that has only just started. The idea and the foundation are its author's work.
+This fork adds the whole desktop, and offers its changes to the author as [pull requests](https://github.com/xnuwin/xnuwin/pulls?q=is%3Apr+author%3Aalihkhawaher),
+one for each topic. It is not an official release of xnuwin.
 
-*Apple's Safari 18.6, unmodified, in a window of its own on Windows 11. Each macOS app gets its own taskbar button
-with its own icon:*
+## Install
 
-<img src="docs/images/taskbar.png" alt="Finder, Safari and Terminal on the Windows taskbar" width="216">
+1. Download `Mac.exe` (1.2 MB) from [Releases](https://github.com/alihkhawaher/xnuwin/releases/latest) and start it.
+2. Choose a folder. It gets macOS from Apple's own server (9 GB) and does the rest.
 
-## What works
+Later, the same file starts, stops and removes the Mac. It is not signed, so Windows may warn before the first start.
 
-- **The command line:** zsh and bash (line editing, job control, signals), and the tools of a macOS install.
-- **The network:** `curl`, and NSURLSession over HTTPS (HTTP/2, certificates checked by macOS's own trustd), with
-  host names from Windows.
-- **A desktop session, seamless:** Finder, Terminal and Safari as Windows windows, with keyboard and mouse. Safari
-  loads and draws web pages.
+You need 64-bit Windows, 32 GB of free disk space (it keeps 25 GB) and 16 GB of memory. The first installation takes a while: the download, then about a quarter of an hour.
+After that, the desktop is there in less than a minute.
 
-It is a research project: expect crashes and missing pieces. [docs/internals.md](docs/internals.md) says in detail
-what works, what doesn't yet, and why.
+## What it can do
 
-## 3D and Metal
+- **The whole desktop:** Dock, menu bar, wallpaper, widgets, System Settings, Calendar and Calculator. The picture follows the size of the window, sharp at every size.
+- **Finder:** search, Recents, tags, the Trash, undo and quick previews.
+- **Sound and recording,** through the PC's own speakers and microphone.
+- **3D on the graphics card:** programs that use OpenGL (2.1 and 4.1) draw on the PC's own card, fast enough for a 3D game.
+- **Video:** YouTube plays in Safari with sound, and QuickTime Player shows films smoothly.
+- **The internet,** through the PC's own connection.
+- **Terminal:** zsh and the everyday tools, such as `top`, `ps` and `lsof`. Programs can be paused and continued.
+- **Single apps, too:** each Mac window can be a Windows window of its own ([how](#single-apps-instead-of-the-desktop)).
 
-Windows are drawn by the CPU today, as WindowServer does on a Mac without a usable GPU. But macOS programs can use the
-PC's GPU through Apple's Metal: a macOS process is a Windows process, so macOS code can call Windows' own Vulkan
-driver directly, in the same address space and with the same memory, with no protocol or copies in between. A Metal
-plugin whose device runs on Vulkan ([gpu/](gpu/README.md), with [metal2vulkan](https://github.com/steelbrain/metal2vulkan)'s
-runtime) gives Metal the PC's GPU, as a Mac's kernel and driver would: on an NVIDIA RTX 4070, Metal finds the GPU,
-compute kernels and render pipelines run on it, and an AppKit window's Metal layer draws at the display's rate.
+## Screenshots
 
-![A Metal window under xnuwin: a triangle drawn on the PC's GPU](docs/images/metal.png)
+![The desktop: widgets, Terminal, Finder and the Dock](docs/images/desktop.jpg)
 
-It is a separate download, `xnuwin-gpu-<version>-windows-x64.zip`, because part of it is GPL code (see
-[gpu/LICENSE](gpu/LICENSE)); unzip it into the same folder and run `tools\install-gpu.ps1`. For now a program uses
-the GPU only when it asks (`XNUWIN_METAL=1`): the system's own drawing doesn't use it yet. [gpu/README.md](gpu/README.md)
-says how to try it and what Metal can do so far.
+| | |
+|---|---|
+| ![Night Drive, a 3D driving game, at 59 frames a second](docs/images/night-drive.jpg) | ![Grapher turning a 3D knot, with Safari behind it](docs/images/grapher.jpg) |
+| A small 3D game written for this test, at about 60 pictures a second | Apple's Grapher on the graphics card, Safari behind it |
+| ![A film playing in QuickTime Player](docs/images/quicktime.jpg) | ![The installer: it asks where macOS should go, then shows what it is doing](docs/images/installer.jpg) |
+| A film in QuickTime Player | The installer |
 
-## No driver, no admin rights
+## The numbers
 
-xnuwin is a user-mode shim: every macOS process is an ordinary Windows process running as you, and the kernel's
-part is done in that process and in a server beside it. Nothing is installed into Windows: no driver, no service, no
-administrator rights, not even Developer Mode. Removing it is deleting two folders.
+Measured on a Xeon E5-2699 v3 from 2014 with 128 GB of memory, an NVIDIA RTX 3060 and Windows 10, with macOS 15.8.3.
 
-A kernel driver could catch macOS system calls directly, but Windows loads only drivers signed through Microsoft, so
-it would be a project in itself, and a driver bug takes the whole machine down. The shim is lighter and easier to
-try. A signed driver may come later, to let macOS programs run with no changes made to their code in memory.
+| What | Result |
+|---|---|
+| Start, until the desktop is there | 40 to 50 seconds |
+| The 3D game | 59 to 60 pictures a second |
+| YouTube in Safari, 720p60 | 56 to 58 pictures a second |
+| A 720p film in QuickTime Player | 28.7 of 30 pictures a second |
+| Processor, with nothing to do | less than one of 36 threads |
+| Memory | 6.2 GB with the desktop open, 10.6 GB with YouTube playing |
 
-## Compared with a virtual machine
+## What does not work yet
 
-- **The CPU:** macOS code runs directly on the processor, as it would on an Intel Mac: no emulation, no hypervisor.
-  Every macOS thread is a Windows thread, which Windows schedules on all cores along with everything else.
-- **Memory:** nothing is set aside for a guest. Each macOS process takes what it uses and gives it back when it
-  exits. Apple's shared libraries (the dyld shared cache, several GB) are mapped once and shared by every macOS
-  process, as on a Mac, and Windows pages them in only as they are used.
-- **Files:** the macOS root is a folder on your disk. The files macOS programs write (in your macOS home folder, for
-  example) are ordinary Windows files.
-- **Windows:** each macOS window is a Windows window, on the taskbar and in Alt+Tab, beside your other apps.
-- **The costs:** each macOS process is a whole Windows process; a desktop session runs about 130 of them, 4 to 6 GB
-  in all. There is no macOS kernel, so nothing that needs a kernel extension or a driver of its own works, and
-  graphics are drawn by the CPU for now.
+- No Bluetooth of its own: Windows keeps the adapter.
+- Finder's search does not look inside PDF and Word files.
+- An app, or one of Apple's small helper programs, may still crash.
+- Apple's developer tools, such as Xcode, Swift and git, are not tested.
+- It was tested on one PC with one graphics card. On yours, something else may fail.
 
-## Requirements
+It is an experiment, not a replacement for a Mac, and it does not protect you as a Mac does: use no accounts or files in it that matter to you.
+[The full list](docs/desktop.md#what-does-not-work).
 
-- Windows 11 x64. Developer Mode is optional: with it, macOS's symlinks in the root are Windows symlinks; without it
-  they are xnuwin's own links, which xnuwin follows itself. Both work the same.
-- macOS Sequoia's `InstallAssistant.pkg`, from Apple (about 15 GB). It must be Sequoia (macOS 15), the last macOS
-  for Intel Macs.
-- About 40 GB of free disk while installing (20 GB after), and 16 GB of RAM or more: a desktop session takes about
-  4 to 6 GB of memory.
+## How it works
 
-## Quick start
+There is no virtual machine, no driver and no emulation. For each Mac program, xnuwin does what the kernel of macOS would do (system calls, messages between programs, memory,
+signals) and leaves everything else to Apple's own code. Every Mac program is an ordinary Windows process that runs as you, without administrator rights. The files of the Mac are
+in a folder on your disk.
 
-Download the latest zip from [Releases](https://github.com/xnuwin/xnuwin/releases), unzip it, and in PowerShell,
-in the unzipped folder:
+[docs/internals.md](docs/internals.md) tells it in detail. For Metal, xnuwin has a separate download: [gpu/README.md](gpu/README.md). It was not tested with this fork.
+
+## Single apps instead of the desktop
+
+xnuwin's first way is still there: Finder, Safari or Terminal as Windows windows, each with its own taskbar button. This fork was tested with the whole desktop only. It needs the zip from
+[xnuwin's releases](https://github.com/xnuwin/xnuwin/releases) or your own build, and Apple's `InstallAssistant.pkg`. In PowerShell, in the unzipped folder:
 
 ```powershell
-# 1. make the macOS root from Apple's installer (about 10 minutes, into %USERPROFILE%\.macos)
 powershell -ExecutionPolicy Bypass -File tools\install-macos.ps1 -Installer $env:USERPROFILE\Downloads\InstallAssistant.pkg
-
-# 2. a macOS shell, in this console
-.\out\xnuwin.exe /bin/zsh -i
-
-# 3. or a desktop session: the apps as Windows windows
 powershell -ExecutionPolicy Bypass -File tools\start-session.ps1 -Apps Finder,Safari
 powershell -ExecutionPolicy Bypass -File tools\stop-session.ps1
-
-# more apps, from Windows, while a session runs
-.\out\xnuwin.exe /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
-
-# to remove it: stops the session and deletes the macOS root (it asks first)
-powershell -ExecutionPolicy Bypass -File tools\uninstall-macos.ps1
 ```
 
-`install-macos.ps1` can be run again after it stopped: each step is skipped when its result is there.
-`start-session.ps1` stops the session if Windows runs low on memory (`-MinFreeGB`, 3 by default); its logs are in
-`out\logs`. xnuwin changes nothing on Windows outside the root and its own folder, so `uninstall-macos.ps1` and then
-deleting the folder remove it all.
+![Safari on Windows in a window of its own, showing Wikipedia's article on Darwin](docs/images/safari.png)
 
-## Building
+## Build it yourself
 
-With [Docker](https://www.docker.com/) only (the `mstorsjo/llvm-mingw` image; nothing is installed on Windows), in a
-clone of this repository:
+With [Docker](https://www.docker.com/), in a clone of this repository. No Apple file is needed:
 
 ```powershell
 docker run --rm -v "${PWD}:/src" -w /src mstorsjo/llvm-mingw:latest sh build.sh
 ```
 
-The programs land in `out\`, where the scripts look for them, so a clone works as an unzipped release does. After a
-rebuild, `tools\setup-session.ps1` refreshes what the session uses in the root. `release.sh` packs `out\` into a
-release zip; [docs/releasing.md](docs/releasing.md) says how a release is made.
-
-## Layout
+The programs land in `out\`, where the scripts look for them. For `Mac.exe` see [installer/README.md](installer/README.md).
 
 | Folder | What |
 |---|---|
-| `loader/` | `xnuwin.exe`, one per macOS process: maps the program and dyld, and serves its system calls |
-| `server/` | `xnuwin-server.exe`: Mach IPC, the mounted macOS volumes, IOKit, host names; it starts the display |
-| `display/` | `xnuwin-display.exe`: the screen, or each window as its own Windows window (seamless) |
-| `setup/`, `prep/` | the native steps of the install: Apple's archive and disk image formats, APFS, the injection index |
-| `session/` | macOS programs of our own a session needs (the login, a Spotlight stand-in), and the lean service list: [docs/session.md](docs/session.md) |
-| `helper/`, `hid/` | more of our own macOS programs: host names for Network.framework, decmpfs, keyboard and pointer |
-| `gpu/` | Metal on the PC's GPU (a Metal plugin over Vulkan), a separate download: [gpu/README.md](gpu/README.md) |
-| `tools/` | install and uninstall (and `install-gpu.ps1`), session start and stop; `tools/dev/` has the developers' helpers |
-| `.github/` | the pipeline: builds the release zips for each tag |
-| `test/` | test programs and scripts |
-| `docs/` | how it works, notes per macOS daemon, plans |
+| `loader/` | `xnuwin.exe`, one per Mac process: maps the program and serves its system calls |
+| `server/` | `xnuwin-server.exe`: messages between programs, the Mac's volumes, devices, host names |
+| `display/` | `xnuwin-display.exe`: the screen, or each window as its own Windows window |
+| `gl/`, `sound/` | OpenGL on the PC's graphics card, and the sound driver |
+| `installer/` | `Mac.exe`, written in Rust |
+| `setup/`, `prep/` | the steps of the installation |
+| `session/`, `helper/`, `hid/` | small Mac programs of xnuwin's own: login, search, host names, keyboard and pointer |
+| `gpu/` | Metal, a separate download |
+| `tools/`, `test/`, `docs/` | scripts, tests, and how it all works |
 
 ## Legal
 
-xnuwin contains no Apple code and ships none: you download macOS from Apple yourself, and the install happens on your
-machine. Apple's macOS license allows running macOS only on Apple-branded hardware; whether your use is allowed is
-yours to check.
+There is no Apple code here and none in the downloads: macOS comes from Apple's own server, to your computer. Apple's licence allows macOS only on Apple computers.
+Whether you may use it is yours to check. This is research, and it is not sold.
 
-xnuwin is released under the [MIT license](LICENSE), except `gpu/bridge/`, which is GPL-2.0-or-later as the
-metal2vulkan runtime it is built with: see [gpu/LICENSE](gpu/LICENSE). That code is only in the separate GPU download.
+The film shown in Safari is Big Buck Bunny, © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
+[MIT licence](LICENSE), as xnuwin, except `gpu/bridge/`, which is GPL-2.0-or-later ([gpu/LICENSE](gpu/LICENSE)) and only in the separate Metal download.
