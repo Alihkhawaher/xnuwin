@@ -1511,6 +1511,10 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         }
         if (a1 && !strcmp((const char *)a1, "Sandbox")) {
             if (a2 == 2 && a3) sip_check((uint64_t *)a3);
+            // sandbox_query_approval_policy_for_path asks which consent a file needs: x[8] the buffer, *x[9] its size, then
+            // the answer's length. None here; left as it was, the answer was "one with an empty name", and Quick Look in
+            // Finder said "Preview not permitted".
+            if (a2 == 2 && a3) { const uint64_t *x = (const uint64_t *)a3; if (x[5] == 0x10000001 && x[8] && x[9]) *(uint64_t *)x[9] = 0; }
             if (a2 == 0 || a2 == 1) SetEnvironmentVariableA("XNUWIN_SANDBOXED", "1");
             // call 4, a process's container path (sandbox_container_path_for_audit_token/pid): nobody has a
             // container. Success would leave the caller's buffer as it was, and dirhelper then takes the daemon
