@@ -2293,6 +2293,7 @@ int main(int argc, char **argv) {
     }
     vfs_init(session);
     server_root = root;
+    if (root) SetEnvironmentVariableA("XNUWIN_ROOT", root);   // what we start (xnuwin-display) looks for the Mac's sound there
     if (root) ondemand_init(root);     // launchd's job files: services on demand (ondemand.c)
     extern void dnssd_start(const char *root, int verbose);
     if (root) dnssd_start(root, verbose);   // host names: /var/run/mDNSResponder, answered by Windows (dnssd.c)
