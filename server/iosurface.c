@@ -2,6 +2,9 @@
 // talks to it (the selectors, the limits and the creation reply were read from its code with tools/dev/disasm.ps1).
 // A surface's memory is a pagefile section of xnuwin-server's, mapped into each task that creates or looks it up
 // (MapViewOfFileNuma2), so every process sees the same pixels, as with the kext.
+// One made around memory its task already has (IOSurfaceAddress: Core Image does so with pictures it is given, and got an empty
+// one: every such picture was blank) is that memory in the task itself. Windows cannot share it afterwards, so other tasks have
+// the section, brought up to date whenever one of them or the task locks it, and what they write goes back at their unlock.
 //
 // The creation reply (also lookups'): a 0x88-byte header and plane records of 0x98 bytes (the framework copies the
 // header and at least one plane record into its client object, at +0x70):
@@ -37,6 +40,7 @@ typedef struct iosurf {
     int nplanes; iosplane planes[IOS_PLANES];
     ioval *values;                     // IOSurfaceSetValue's
     port *port;                        // IOSurfaceCreateMachPort's
+    task *wrapper; uint64_t wrap, wraplen; int shown;   // made around this task's memory at wrap; shown: another task has it too
     struct iosurf *next;
 } iosurf;
 static iosurf *ios_list;
@@ -217,6 +221,7 @@ static iosurf *ios_create(ioval *props) {
     if (s->alloc < planes) s->alloc = planes;
     static int shown;
     if (s->nplanes && shown < 3) { shown++; char t[4096] = ""; ios_show(props, t, sizeof t); LOG("iokit: a planar IOSurface: %s\n", t); }
+    s->wrap = ios_num(props, "IOSurfaceAddress", 0); s->wraplen = s->alloc;
     s->alloc = (s->alloc + 0xFFFF) & ~0xFFFFull;    // whole 64 KB: views of it are
     if (!s->alloc) s->alloc = 0x10000;
     ios_made += s->alloc;                          // a line at every 256 MB made: made, and still not released
@@ -251,10 +256,32 @@ static uint64_t ios_map(task *t, HANDLE sec, uint64_t size) {
     return (uint64_t)(uintptr_t)v;
 }
 
+// A wrapped surface's pixels between its task's memory and the section (back: from the section into the task). Pages the task has
+// not touched yet are not there in Windows: they are zero
+static void ios_wrap_copy(iosurf *s, int back) {
+    if (!s->wrap || !s->shown || !s->wrapper || !s->wrapper->proc) return;
+    if (WaitForSingleObject(s->wrapper->proc, 0) == WAIT_OBJECT_0) return;     // it ended: its memory reads as nothing, not as zeros
+    uint8_t *v = MapViewOfFile(s->sec, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!v) return;
+    for (uint64_t at = 0, n; at < s->wraplen; at += n) {
+        void *m = (void *)(uintptr_t)(s->wrap + at); SIZE_T did = 0;
+        n = s->wraplen - at < 0x100000 ? s->wraplen - at : 0x100000;
+        if (back ? WriteProcessMemory(s->wrapper->proc, m, v + at, (SIZE_T)n, &did) : ReadProcessMemory(s->wrapper->proc, m, v + at, (SIZE_T)n, &did)) continue;
+        for (uint64_t k = 0, w; k < n; k += w) {              // page by page
+            w = 0x1000 - ((s->wrap + at + k) & 0xFFF); if (w > n - k) w = n - k;
+            if (back) WriteProcessMemory(s->wrapper->proc, (uint8_t *)m + k, v + at + k, (SIZE_T)w, &did);
+            else if (!ReadProcessMemory(s->wrapper->proc, (uint8_t *)m + k, v + at + k, (SIZE_T)w, &did)) memset(v + at + k, 0, (size_t)w);
+        }
+    }
+    UnmapViewOfFile(v);
+}
+
 // The creation/lookup reply for task t (mapping the surface there)
 static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     if (c->maxiout < 0x120) return kIOReturnBadArgument;
-    uint64_t base = ios_map(t, s->sec, s->alloc), page = ios_map(t, s->page, 0x10000);
+    int own = s->wrap && s->wrapper == t;
+    if (s->wrap && !own) { s->shown = 1; ios_wrap_copy(s, 0); }
+    uint64_t base = own ? s->wrap : ios_map(t, s->sec, s->alloc), page = ios_map(t, s->page, 0x10000);
     if (!base || !page) return kIOReturnNoMemory;
     uint32_t n = c->maxiout < IOS_REPLY_SIZE ? c->maxiout : IOS_REPLY_SIZE;
     uint8_t *r = c->iout;
@@ -311,6 +338,7 @@ static void ios_release(iosurf *s) {
 static void ios_task_gone(task *t) {
     for (iosurf *s = ios_list, *next; s; s = next) {
         next = s->next;
+        if (s->wrapper == t) s->wrapper = NULL;               // its memory is gone: others keep the pixels of the last lock
         for (int i = 0; i < s->nuses; i++) {
             iosuse *u = &s->uses[i];
             if (u->t != t) continue;
@@ -340,6 +368,7 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
         iosurf *s = ios_create(props);
         if (props) iv_free(props);
         if (!s) return kIOReturnNoMemory;
+        if (s->wrap) s->wrapper = cn->owner;
         int32_t kr = ios_reply(cn->owner, s, c);
         if (kr) { s->refs = 1; ios_release(s); }
         return kr;
@@ -400,6 +429,10 @@ static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
     if (index <= 3 || index == 5) {
         iosurf *s = ios_find((uint32_t)a[0]);
         if (!s) return index == 5 ? 0 : kIOReturnNotFound;
+        if (s->wrap && index <= 3 && index != 1) {               // brought up to date, or written back
+            int own = s->wrapper == cn->owner;
+            if (index == 3 && !own && !(a[1] & 1)) ios_wrap_copy(s, 1); else if (index != 3 ? !own : own && !(a[1] & 1)) ios_wrap_copy(s, 0);
+        }
         if (index <= 1) ios_count(s, cn->owner, (uint32_t)a[1], index ? -1 : 1);
         else if (index == 5) {
             iosuse *u = ios_use(s, cn->owner);
@@ -410,7 +443,7 @@ static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
             uint32_t now = (uint32_t)(index == 3 && !(a[1] & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
             ios_seed_out = 1ull << 32 | now;                        // the loader stores it at a[2]
             HANDLE h = NULL;
-            if (ios_page_want && cn->owner->proc && DuplicateHandle(GetCurrentProcess(), s->page, cn->owner->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) ios_page_out = (uint64_t)(uintptr_t)h;
+            if (ios_page_want && !s->wrap && cn->owner->proc && DuplicateHandle(GetCurrentProcess(), s->page, cn->owner->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) ios_page_out = (uint64_t)(uintptr_t)h;
         }
         return 0;
     }

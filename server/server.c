@@ -1536,7 +1536,7 @@ static task *task_for_pid(DWORD pid) {
                                         t->special[TASK_BOOTSTRAP_PORT] == lite_bootstrap ? "launchd-lite" : "launchd");
     for (int i = 0; i < 3; i++) t->registered[i] = default_registered[i];
     // memory entries: sections both ways; mach_vm_map into another task: a view mapped there (VM_OPERATION)
-    t->proc = OpenProcess(SYNCHRONIZE | PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    t->proc = OpenProcess(SYNCHRONIZE | PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!t->proc) t->proc = OpenProcess(SYNCHRONIZE | PROCESS_DUP_HANDLE, FALSE, pid);
     if (t->proc) RegisterWaitForSingleObject(&t->wait, t->proc, on_task_death, t, INFINITE, WT_EXECUTEONLYONCE);
     t->start = ft_now();
