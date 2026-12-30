@@ -2752,9 +2752,10 @@ static int fd_spec_needed(int i, const fdent *e) {         // stdio: Windows han
     return i > 2 || !(e->kind == FD_FILE || e->kind == FD_PIPE || e->kind == FD_NULL || e->kind == FD_CONSOLE) || (e->flags & (O_APPEND | O_NONBLOCK)) ||
            (e->kind == FD_PIPE && e->dir_pos);             // a FIFO's number
 }
+static HANDLE exec_ready;              // (an execve) set by the new image when it runs
 static void fd_spec(arglist *l, int i, fdent *e, HANDLE h) {
     char spec[LD_PATH + 160];
-    snprintf(spec, sizeof spec, "%d:%d:%d:%d:%d:%d:%llu:%llu:%llu:%s", i, e->kind, e->flags & ~O_CLOEXEC, e->sfam, e->stype, e->connected,
+    snprintf(spec, sizeof spec, "%d:%d:%d:%d:%d:%d:%llu:%llu:%llu:%s", i, e->kind, e->flags & ~O_CLOEXEC, e->sfam, e->stype, e->connected | (exec_ready ? e->locks << 8 : 0),
              (unsigned long long)(e->kind == FD_VFS ? vfs_pos(e->vn) : e->dir_pos), (unsigned long long)e->ofd, (unsigned long long)h, e->mac_path ? e->mac_path : "");
     arg_opt(l, "--fd", spec);
 }
@@ -2830,12 +2831,14 @@ static void fds_close_all(void) {
     AcquireSRWLockExclusive(&fd_lock);
     for (int i = 0; i < MAX_FDS; i++) {
         if (fds[i].kind == FD_FREE) continue;
+        if (!fds[i].cloexec) fds[i].locks = 0;             // these are the new image's, with their file
         if (i <= 2 && fds[i].kind != FD_VFS && fds[i].h && fds[i].h != INVALID_HANDLE_VALUE) { CloseHandle(fds[i].h); fds[i].h = NULL; }
         fd_close(&fds[i]);
     }
     ReleaseSRWLockExclusive(&fd_lock);
 }
 
+static void exec_ready_make(arglist *l);
 static int do_execve(const char *path, char *const *argv, char *const *envp) {
     char wp[LD_PATH], am[LD_PATH], fl[LD_PATH], ov[LD_PATH];
     // a symlink (vi -> vim) runs its target; the new image still sees the path it was run by
@@ -2858,6 +2861,7 @@ static int do_execve(const char *path, char *const *argv, char *const *envp) {
     char ss[96], argfile[MAX_PATH];
     sig_exec_state(ss, sizeof ss);
     arg_opt(&al, "--sig", ss);
+    exec_ready_make(&al);
     AcquireSRWLockExclusive(&spawn_lock);
     fds_noinherit();
     for (int i = 0; i < MAX_FDS; i++) {
@@ -2881,7 +2885,7 @@ static int do_execve(const char *path, char *const *argv, char *const *envp) {
     fflush(stdout); fflush(stderr);
     sig_exec_handoff();
     tmark("exec: starting the new image");
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = xnuwin_start(real, cmd, 0, NULL, NULL, &si, &pi);
     ReleaseSRWLockExclusive(&spawn_lock);
     free(cmd);
     if (!ok) { DeleteFileA(envfile); if (argfile[0]) DeleteFileA(argfile); return D_ENOENT; }
@@ -2910,11 +2914,44 @@ static void exec_wait_finish(void *arg) {
     extern void shreg_release(void);
     mem_release_all();
     shreg_release();
+    // Once the new image has its place (it answers for this pid, and holds this process so that Windows does not give the
+    // number to another), its parent gets a handle to it and this process goes: each program would else keep 4 MB and a
+    // line in Task Manager for a process that only waits. A parent outside xnuwin waits for this very process: then it stays.
+    HANDLE w[2] = { child, exec_ready };
+    extern int xnuwin_from_windows(void);
+    if (exec_ready && !xnuwin_from_windows() && WaitForMultipleObjects(2, w, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        extern DWORD xnuwin_ppid(void), sig_box_winpid(int32_t pid);
+        DWORD pw = sig_box_winpid((int32_t)xnuwin_ppid());
+        HANDLE p = pw ? OpenProcess(PROCESS_DUP_HANDLE, FALSE, pw) : NULL, theirs = NULL;
+        if (!pw) TerminateProcess(GetCurrentProcess(), EXEC_MOVED_TAG);     // the parent has ended: nobody waits
+        if (p && DuplicateHandle(GetCurrentProcess(), child, p, &theirs, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, 0) &&
+            (uint64_t)theirs >> 26 == 0) TerminateProcess(GetCurrentProcess(), EXEC_MOVED_TAG | (DWORD)((uint64_t)theirs >> 2));
+    }
     WaitForSingleObject(child, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(child, &code);
     bsd_at_exit();
     TerminateProcess(GetCurrentProcess(), code);
+}
+static void exec_ready_name(char *n, size_t cap, DWORD from) { snprintf(n, cap, "Local\\xnuwin-exec-%lu", (unsigned long)from); }
+static void exec_ready_make(arglist *l) {      // before the new image starts
+    char n[64], id[16];
+    exec_ready_name(n, sizeof n, GetCurrentProcessId());
+    exec_ready = CreateEventA(NULL, TRUE, FALSE, n);
+    if (!exec_ready) return;
+    snprintf(id, sizeof id, "%lu", (unsigned long)GetCurrentProcessId());
+    arg_opt(l, "--from", id);
+    extern int xnuwin_child_give(int i, char *spec, size_t n);
+    char spec[64];
+    for (int i = 0, k; (k = xnuwin_child_give(i, spec, sizeof spec)); i++) if (k > 0) arg_opt(l, "--child", spec);
+}
+void bsd_exec_ready(DWORD from) {
+    static HANDLE first;               // the process whose Windows number is our macOS pid: held for as long as we run
+    char n[64];
+    exec_ready_name(n, sizeof n, from);
+    if (xnuwin_pid != 1 && !(first = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)xnuwin_pid * 4))) return;
+    HANDLE e = OpenEventA(EVENT_MODIFY_STATE, FALSE, n);
+    if (e) { SetEvent(e); CloseHandle(e); }
 }
 static void exec_wait_and_exit(HANDLE child) {
     const SIZE_T sz = 256 * 1024;
@@ -3094,6 +3131,7 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     arg_opt(&al, "--exec-path", path);
     arg_opt(&al, "--argv0", argv && argv[0] ? argv[0] : path);
     arg_opt(&al, "--sig", ss);
+    if (flags & PSA_SETEXEC) exec_ready_make(&al);
     static HANDLE dups[MAX_FDS];       // (under spawn_lock) the child's own handles for its fds above 2: two of them may be one of ours
     int ndups = 0;
     for (int i = 0; i < MAX_FDS; i++) {
@@ -3111,7 +3149,7 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
     char *cmd = arg_cmdline(&al, argfile);
     fflush(stdout); fflush(stderr);
     if (flags & PSA_SETEXEC) sig_exec_handoff();
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, wenv, cwd[0] ? cwd : NULL, &si, &pi);
+    BOOL ok = xnuwin_start(real, cmd, CREATE_SUSPENDED, wenv, cwd[0] ? cwd : NULL, &si, &pi);
     for (int i = 0; i < ndups; i++) CloseHandle(dups[i]);
     ReleaseSRWLockExclusive(&spawn_lock);
     free(cmd); free(wenv);
@@ -4971,7 +5009,7 @@ void bsd_exec_fd(const char *spec) {
     fdent *e = &fds[fd];
     HANDLE hh = fd <= 2 ? e->h : (HANDLE)h;
     memset(e, 0, sizeof *e);
-    e->kind = kind; e->h = hh; e->flags = flags; e->sfam = sfam; e->stype = stype; e->connected = connected; e->ofd = ofd;
+    e->kind = kind; e->h = hh; e->flags = flags; e->sfam = sfam; e->stype = stype; e->connected = connected & 0xFF; e->locks = connected >> 8; e->ofd = ofd;
     if (spec[at]) e->mac_path = _strdup(spec + at);
     if (kind == FD_VFS) {
         if (e->mac_path && (e->vn = vfs_adopt(e->h, e->mac_path))) { e->h = vfs_handle(e->vn); vfs_seek(e->vn, pos); }

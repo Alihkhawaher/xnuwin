@@ -255,9 +255,72 @@ const char *xnuwin_root(void) { return root_dir; }
 
 // What a child (execve, fork) needs to run under the same root and options.
 void xnuwin_child_cmdline(char *out, size_t n) {
-    char self[MAX_PATH];
-    GetModuleFileNameA(NULL, self, MAX_PATH);
-    snprintf(out, n, "\"%s\" --root \"%s\"%s", self, root_dir, verbose ? " -v" : "");
+    snprintf(out, n, "\"%s\" --root \"%s\"%s", xnuwin_exe(), root_dir, verbose ? " -v" : "");
+}
+
+// ---- a program runs under its own name ---------------------------------------------------------
+// Windows names a process by its file, so all of macOS was "xnuwin.exe". A program is started by a hard link to it with
+// the program's name, run\\Finder.exe beside xnuwin.exe (no copy: one file with many names); its command line stays as it
+// was. Not possible (another file system, over 1023 links): started as xnuwin.exe.
+const char *xnuwin_exe(void) {         // ...\\xnuwin.exe, also in a process started by another name
+    static char self[MAX_PATH];
+    if (!self[0]) {
+        char p[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, p, MAX_PATH);
+        while (n && p[n - 1] != '\\') n--;
+        if (n > 5 && !_strnicmp(p + n - 5, "\\run\\", 5) && n + 8 < MAX_PATH) strcpy(p + n - 4, "xnuwin.exe");
+        strcpy(self, p);
+    }
+    return self;
+}
+static uint64_t file_number(const char *path) {
+    BY_HANDLE_FILE_INFORMATION i; uint64_t r = 0;
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (GetFileInformationByHandle(h, &i)) r = (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow;
+    CloseHandle(h);
+    return r;
+}
+static int listens(const char *name) {
+    static const char *const l[] = { "netbiosd", "replicatord", "mDNSResponder", "rapportd", "sharingd", "ControlCenter", "AirPlayXPCHelper" };
+    for (int i = 0; i < (int)(sizeof l / sizeof *l); i++) if (!strcmp(name, l[i])) return 1;
+    return 0;
+}
+// The file to start macOS's program prog by. (prog NULL, a fork's child: the one this process runs from)
+static const char *exe_for(const char *prog, char *out, size_t n) {
+    // These take connections from the network from the start: Windows' firewall asks once for each file name, so they
+    // share xnuwin.exe's answer
+    const char *exe = xnuwin_exe(), *b = strrchr(exe, '\\');
+    if (!prog) { DWORD k = (DWORD)n; return QueryFullProcessImageNameA(GetCurrentProcess(), 0, out, &k) ? out : exe; }
+    if (!b || _stricmp(b, "\\xnuwin.exe")) return exe;      // another loader, tried beside it
+    const char *s = strrchr(prog, '/');
+    char name[128]; size_t k = 0;
+    for (s = s ? s + 1 : prog; *s && k < 100; s++) name[k++] = (unsigned char)*s < 32 || (unsigned char)*s >= 127 || strchr("<>:\"\\|?*", *s) ? '_' : *s;
+    name[k] = 0;
+    if (!k) return exe;
+    if (listens(name)) return exe;
+    int d = (int)(b - exe), l = snprintf(out, n, "%.*s\\run\\%s.exe", d, exe, name);
+    if (l < 0 || l >= (int)n || l >= MAX_PATH - 24) return exe;
+    uint64_t have = file_number(out), want = file_number(exe);
+    if (have && have == want) return out;
+    if (have) {                        // xnuwin.exe was replaced: a running one's name can be changed, not deleted
+        char old[MAX_PATH + 32];
+        snprintf(old, sizeof old, "%.*s\\run\\old-%lu-%llu", d, exe, GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+        if (MoveFileExA(out, old, 0)) DeleteFileA(old);
+    }
+    if (!CreateHardLinkA(out, exe, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        char dir[MAX_PATH];
+        snprintf(dir, sizeof dir, "%.*s\\run", d, exe);
+        CreateDirectoryA(dir, NULL);
+        CreateHardLinkA(out, exe, NULL);
+    }
+    return file_number(out) == want ? out : exe;           // (another process may have made it just now)
+}
+BOOL xnuwin_start(const char *prog, char *cmd, DWORD flags, void *env, const char *cwd, STARTUPINFOA *si, PROCESS_INFORMATION *pi) {
+    char name[MAX_PATH];
+    const char *exe = exe_for(prog, name, sizeof name);
+    if (CreateProcessA(exe, cmd, NULL, NULL, TRUE, flags, env, cwd, si, pi)) return TRUE;
+    return exe != xnuwin_exe() && CreateProcessA(xnuwin_exe(), cmd, NULL, NULL, TRUE, flags, env, cwd, si, pi);   // (its name changed hands just now)
 }
 
 // --envfile: the macOS environment from execve, NUL-separated (the file is deleted after reading)
@@ -317,6 +380,7 @@ int main(int argc, char **argv) {
     int i = 1;
     const char *argv0 = NULL, *exec_path = NULL, *sigstate = NULL, *vfs_stdio[3];
     int nvfs = 0, npty = 0, nfd = 0;
+    DWORD exec_from = 0;
     const char *pty_stdio[3];
     if (argc > 1) for (int k = 1; k + 1 < argc && argv[k][0] == '-'; k++) {   // --args-from FILE: the rest of the command line (bsd.c, arg_cmdline)
         if (!strcmp(argv[k], "--root")) { k++; continue; }
@@ -331,6 +395,7 @@ int main(int argc, char **argv) {
         break;
     }
     const char **fd_specs = calloc((size_t)argc + 1, sizeof *fd_specs);
+    const char **kids = calloc((size_t)argc + 1, sizeof *kids); int nkids = 0;
     // the default root: %USERPROFILE%\.macos (tools/install-macos.ps1 makes it), else <xnuwin.exe's folder>\root
     {
         char prof[MAX_PATH], dyld[MAX_PATH + 32], sys[MAX_PATH + 32];
@@ -340,7 +405,7 @@ int main(int argc, char **argv) {
         if (k && k < sizeof prof && (GetFileAttributesA(dyld) != INVALID_FILE_ATTRIBUTES || GetFileAttributesA(sys) != INVALID_FILE_ATTRIBUTES))
             snprintf(root_dir, sizeof root_dir, "%s\\.macos", prof);
         else {
-            GetModuleFileNameA(NULL, root_dir, MAX_PATH);
+            snprintf(root_dir, sizeof root_dir, "%s", xnuwin_exe());
             char *sl = strrchr(root_dir, '\\'); if (sl) *sl = 0;
             strncat(root_dir, "\\root", sizeof root_dir - strlen(root_dir) - 1);
         }
@@ -354,6 +419,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--argv0") && i + 1 < argc) argv0 = argv[++i];
         else if (!strcmp(argv[i], "--exec-path") && i + 1 < argc) exec_path = argv[++i];
         else if (!strcmp(argv[i], "--sig") && i + 1 < argc) sigstate = argv[++i];               // from execve
+        else if (!strcmp(argv[i], "--child") && i + 1 < argc) { if (nkids < argc) kids[nkids++] = argv[i + 1]; i++; }   // execve: our children
+        else if (!strcmp(argv[i], "--from") && i + 1 < argc) exec_from = strtoul(argv[++i], NULL, 10);   // execve: the old image's process
         else if (!strcmp(argv[i], "--vfs-fd") && i + 1 < argc) { if (nvfs < 3) vfs_stdio[nvfs++] = argv[i + 1]; i++; }   // from execve
         else if (!strcmp(argv[i], "--pty-fd") && i + 1 < argc) { if (npty < 3) pty_stdio[npty++] = argv[i + 1]; i++; }   // from execve
         else if (!strcmp(argv[i], "--fd") && i + 1 < argc) fd_specs[nfd++] = argv[++i];        // from execve, posix_spawn
@@ -421,6 +488,7 @@ int main(int argc, char **argv) {
     for (int k = 0; k < nvfs; k++) { extern void bsd_stdio_vfs(const char *); bsd_stdio_vfs(vfs_stdio[k]); }
     for (int k = 0; k < npty; k++) { extern void bsd_stdio_pty(const char *); bsd_stdio_pty(pty_stdio[k]); }
     for (int k = 0; k < nfd; k++) { extern void bsd_exec_fd(const char *); bsd_exec_fd(fd_specs[k]); }
+    for (int k = 0; k < nkids; k++) { extern void xnuwin_child_take(const char *); xnuwin_child_take(kids[k]); }
     inject_init(root_dir);             // before anything is mapped (fork children map more later)
     tmark("inject_init");
 
@@ -504,6 +572,7 @@ int main(int argc, char **argv) {
     {   // who we are, for the process list (procs.c) and proc_info (launchd identifies its callers so)
         extern DWORD xnuwin_ppid(void);
         procs_announce(b, xnuwin_ppid(), mac, ac, av);
+        if (exec_from) bsd_exec_ready(exec_from);
     }
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
     tmark("to dyld");

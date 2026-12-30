@@ -2329,7 +2329,7 @@ void kern_init(void) {
     DWORD session = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
     snprintf(pipe_name, sizeof pipe_name, XNUWIN_PIPE_FMT, session);
-    GetModuleFileNameA(NULL, server_exe, MAX_PATH);
+    snprintf(server_exe, MAX_PATH, "%s", xnuwin_exe());
     char *s = strrchr(server_exe, '\\');
     if (s) s[1] = 0; else server_exe[0] = 0;
     strncat(server_exe, "xnuwin-server.exe", MAX_PATH - strlen(server_exe) - 1);

@@ -1521,6 +1521,7 @@ static int program_held(const char *path) {   // under L
 }
 
 // ---- tasks ---------------------------------------------------------------------------------------
+static task *task_by_mac_pid(DWORD mac_pid);
 static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
     (void)timed_out;
     task *t = param;
@@ -1541,6 +1542,9 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
     }
     WakeAllConditionVariable(&proc_cv(t->mac_pid ? t->mac_pid : t->pid / 4));
     WakeAllConditionVariable(&t->pn_cv);
+    // an old image that exec'd: its advisory locks are the new image's (they are kept across exec)
+    { task *n = t->execd ? task_by_mac_pid(t->mac_pid ? t->mac_pid : t->pid / 4) : NULL;
+      if (n) for (flk *k = flocks; k; k = k->next) if (k->t == t) k->t = n; }
     for (flk **pp = &flocks; *pp; ) {        // its advisory locks go with it
         if ((*pp)->t == t) { flk *k = *pp; *pp = k->next; free(k); } else pp = &(*pp)->next;
     }

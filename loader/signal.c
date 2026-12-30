@@ -322,7 +322,7 @@ static void wout(const char *fmt, ...);
 static void watch_once(HANDLE err, int bt);
 static void dump_now(void) {
     char fn[MAX_PATH + 64];
-    DWORD n = GetModuleFileNameA(NULL, fn, MAX_PATH);
+    size_t n = (size_t)snprintf(fn, MAX_PATH, "%s", xnuwin_exe());
     while (n && fn[n - 1] != '\\') n--;
     snprintf(fn + n, sizeof fn - n, "logs\\dump-%lu.log", (unsigned long)GetCurrentProcessId());
     HANDLE f = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
@@ -616,6 +616,17 @@ DWORD sig_box_tables(int32_t pid, proc_tables *t) {
     HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, mn);
     const sigbox *b = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(sigbox)) : NULL;
     if (b) { w = (DWORD)b->winpid; *t = b->tab; UnmapViewOfFile(b); }
+    if (m) CloseHandle(m);
+    return w;
+}
+
+DWORD sig_box_winpid(int32_t pid) {            // the Windows process that is macOS's pid now, 0: none
+    char mn[64], en[64];
+    DWORD w = 0;
+    box_names(pid, mn, en, sizeof mn);
+    HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, mn);
+    const sigbox *b = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(sigbox)) : NULL;
+    if (b) { w = (DWORD)b->winpid; UnmapViewOfFile(b); }
     if (m) CloseHandle(m);
     return w;
 }

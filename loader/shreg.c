@@ -549,7 +549,11 @@ static int map_and_slide(uint32_t nfiles, const d_shared_file *files, uint32_t n
     if (mapped) return D_EINVAL;
     if (!nfiles || nfiles > 16 || !nmaps || nmaps > 64) return D_EINVAL;
     uint64_t dslide = files[0].slide, s = dslide & ~(GRAN - 1);  // Windows maps at 64 KB: the kernel picks the slide
+    // Windows loads apphelp.dll into a process whose program file it sees for the first time, and not again: its place must
+    // be kept free, too (each program has a file name of its own, so the first start of each would find no libraries)
+    HMODULE seen = GetModuleHandleA("apphelp.dll"), ah = seen ? NULL : LoadLibraryA("apphelp.dll");
     uint64_t fit = free_slide(s, nmaps, maps);
+    if (ah) FreeLibrary(ah);
     if (fit == ~0ull) LOG("shared region: Windows' own DLLs leave no place for it (tried from slide 0x%llx down)\n", (unsigned long long)s);
     else s = fit;
     VLOG("shared region: dyld's slide 0x%llx, ours 0x%llx\n", (unsigned long long)dslide, (unsigned long long)s);

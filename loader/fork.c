@@ -120,10 +120,26 @@ int xnuwin_from_windows(void) { return !has_parent; }   // the process Windows s
 
 // ---- children (for wait4 and SIGCHLD) ----------------------------------------------
 // A child's pid is its Windows pid: a fork child's macOS pid (execve keeps it).
-static struct { DWORD pid; HANDLE h; int noted; } children[256];
+static struct { DWORD pid; HANDLE h; int noted, given; } children[256];   // given: by the image before an execve
 static int nchildren;
 static SRWLOCK child_lock = SRWLOCK_INIT;
 static HANDLE children_changed;
+
+// A child that exec'd: its new image is another Windows process, and the old one ended when that ran, with the handle it
+// put into this process for the new one in its exit code (bsd.c, exec_wait_finish). Under child_lock. 1: it goes on.
+static int exec_moved(int k) {
+    DWORD code = 0;
+    if (!GetExitCodeProcess(children[k].h, &code) || (code & 0xFF000000u) != EXEC_MOVED_TAG) return 0;
+    CloseHandle(children[k].h);
+    children[k].h = (HANDLE)(uintptr_t)((uint64_t)(code & 0x00FFFFFFu) << 2);
+    if (children[k].given) {           // (that handle may be in the image before us)
+        extern DWORD sig_box_winpid(int32_t pid);
+        DWORD w = sig_box_winpid((int32_t)children[k].pid);
+        children[k].h = w ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, w) : NULL;
+        if (!children[k].h) children[k].h = CreateEventA(NULL, TRUE, TRUE, NULL);      // ended just now: no exit code to be had
+    }
+    return 1;
+}
 
 // SIGCHLD: one thread waits for any child not yet reported to exit
 static DWORD WINAPI child_watcher(LPVOID p) {
@@ -138,10 +154,11 @@ static DWORD WINAPI child_watcher(LPVOID p) {
         DWORD r = WaitForMultipleObjects((DWORD)n, hs, FALSE, INFINITE);
         if (r == WAIT_OBJECT_0 || r >= WAIT_OBJECT_0 + (DWORD)n) continue;
         AcquireSRWLockExclusive(&child_lock);
-        int k = idx[r - WAIT_OBJECT_0];
-        if (k < nchildren && children[k].h == hs[r - WAIT_OBJECT_0]) children[k].noted = 1;
+        int k = idx[r - WAIT_OBJECT_0], ended = 1;
+        if (k < nchildren && children[k].h == hs[r - WAIT_OBJECT_0]) { if (exec_moved(k)) ended = 0; else children[k].noted = 1; }
+        else ended = 0;                // reaped, or already taken up as its new image: looked at again
         ReleaseSRWLockExclusive(&child_lock);
-        sig_raise(D_SIGCHLD);
+        if (ended) sig_raise(D_SIGCHLD);
     }
 }
 
@@ -153,22 +170,44 @@ void xnuwin_add_child(DWORD pid, HANDLE h) {
         children_changed = CreateEventA(NULL, FALSE, FALSE, NULL);
         CloseHandle(CreateThread(NULL, 64 * 1024, child_watcher, NULL, 0, NULL));
     }
-    if (nchildren < 256) { children[nchildren].pid = pid / 4; children[nchildren].h = h; children[nchildren].noted = 0; nchildren++; }
+    if (nchildren < 256) { children[nchildren].pid = pid / 4; children[nchildren].h = h; children[nchildren].noted = children[nchildren].given = 0; nchildren++; }
     else CloseHandle(h);
     ReleaseSRWLockExclusive(&child_lock);
     SetEvent(children_changed);
 }
 
+// An execve: the new image has the same children (a shell's `job & exec program`). 0: no more, -1: not passed
+int xnuwin_child_give(int i, char *spec, size_t n) {
+    int r = 0;
+    AcquireSRWLockExclusive(&child_lock);
+    if (i < nchildren) {
+        r = SetHandleInformation(children[i].h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ? 1 : -1;
+        snprintf(spec, n, "%lu:%llu", children[i].pid, (unsigned long long)(uintptr_t)children[i].h);
+    }
+    ReleaseSRWLockExclusive(&child_lock);
+    return r;
+}
+void xnuwin_child_take(const char *spec) {
+    unsigned long pid; unsigned long long h;
+    if (sscanf(spec, "%lu:%llu", &pid, &h) != 2) return;
+    SetHandleInformation((HANDLE)(uintptr_t)h, HANDLE_FLAG_INHERIT, 0);
+    xnuwin_add_child(pid * 4, (HANDLE)(uintptr_t)h);
+    AcquireSRWLockExclusive(&child_lock);
+    for (int i = 0; i < nchildren; i++) if (children[i].pid == pid) children[i].given = 1;
+    ReleaseSRWLockExclusive(&child_lock);
+}
+
 // a child that is not an xnuwin process any more (or not yet): end it, as the signal would
 int xnuwin_kill_child(int32_t pid, int sig) {
     int found = 0;
-    AcquireSRWLockShared(&child_lock);
+    AcquireSRWLockExclusive(&child_lock);
     for (int i = 0; i < nchildren; i++)
         if (children[i].pid == (DWORD)pid) {
             found = 1;
+            while (exec_moved(i)) ;
             if (sig) TerminateProcess(children[i].h, 0x5EC00000u | (UINT)sig);
         }
-    ReleaseSRWLockShared(&child_lock);
+    ReleaseSRWLockExclusive(&child_lock);
     return found;
 }
 
@@ -239,7 +278,7 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     fflush(stdout); fflush(stderr);
     tmark("fork: starting the child");
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = xnuwin_start(NULL, cmd, 0, NULL, NULL, &si, &pi);
     tmark("fork: child created");
     bsd_fview_uninherit();
     free(cmd);
@@ -292,6 +331,7 @@ int64_t xnuwin_wait4(swapblk *b, int64_t pid, int32_t *status, int options, void
         AcquireSRWLockExclusive(&child_lock);
         int k = idx[r];
         if (k >= nchildren || children[k].h != hs[r]) { ReleaseSRWLockExclusive(&child_lock); continue; }   // reaped meanwhile
+        if (exec_moved(k)) { ReleaseSRWLockExclusive(&child_lock); continue; }
         DWORD cpid = children[k].pid, code = 0;
         GetExitCodeProcess(children[k].h, &code);
         CloseHandle(children[k].h);

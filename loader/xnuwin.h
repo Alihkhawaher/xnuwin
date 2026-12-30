@@ -274,3 +274,8 @@ void sig_exec_state(char *out, size_t n);   // execve: dispositions and mask for
 void sig_set_exec_state(const char *s);
 
 
+const char *xnuwin_exe(void);          // ...\xnuwin.exe (xnuwin.c)
+// a Windows process for macOS's program prog (NULL: a fork's child), under its name, run\<its name>.exe; it inherits handles
+BOOL xnuwin_start(const char *prog, char *cmd, DWORD flags, void *env, const char *cwd, STARTUPINFOA *si, PROCESS_INFORMATION *pi);
+#define EXEC_MOVED_TAG 0xE7000000u     // exit code of a process whose image an execve started anew: | its handle in the parent >> 2 (fork.c)
+void bsd_exec_ready(DWORD from);       // the new image of an execve runs: the old one may go (bsd.c)
