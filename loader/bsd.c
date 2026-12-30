@@ -886,13 +886,14 @@ static int xa_set(const char *wp, const char *name, const void *buf, uint64_t si
     if ((options & 2) && a != INVALID_FILE_ATTRIBUTES) r = 17;            // XATTR_CREATE: EEXIST
     else if ((options & 4) && a == INVALID_FILE_ATTRIBUTES) r = 93;       // XATTR_REPLACE: ENOATTR
     else {
-        HANDLE h = CreateFileW(s, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+        HANDLE h = CreateFileW(s, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS,
                                FILE_FLAG_BACKUP_SEMANTICS, NULL);
         if (h == INVALID_HANDLE_VALUE) r = GetLastError() == ERROR_ACCESS_DENIED ? 1 : 5;
         else {
             DWORD put = 0;
             FILETIME keep = { 0xFFFFFFFF, 0xFFFFFFFF };        // the file's dates stay as they are
-            SetFileTime(h, NULL, &keep, &keep);
+            SetFileTime(h, NULL, &keep, &keep);                // (emptied only then: CREATE_ALWAYS changed the date)
+            SetEndOfFile(h);
             if (size && !WriteFile(h, buf, (DWORD)size, &put, NULL)) r = 5;
             CloseHandle(h);
         }
@@ -1104,6 +1105,13 @@ static HANDLE open_link(const char *mac, char *wp, size_t n, int64_t *len) {   /
     free(w);
     return h;
 }
+// The time of the last change of any kind (its attributes, mode, name, links), not only of its contents: NTFS keeps it.
+// Spotlight sees by it that a file got a tag or was opened (an extended attribute); it was the contents' time.
+static void change_time(HANDLE h, d_stat64 *st) {
+    FILE_BASIC_INFO b;
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &b, sizeof b) && b.ChangeTime.QuadPart > 0)
+        st->st_ctimespec = ft_to_ts((FILETIME){ b.ChangeTime.LowPart, (DWORD)b.ChangeTime.HighPart });
+}
 static void link_stat(HANDLE h, int64_t len, d_stat64 *st) {   // lstat's answer, and fstat's of a link opened with O_SYMLINK
     extern uint32_t vfs_data_dev(void);
     BY_HANDLE_FILE_INFORMATION fi;
@@ -1160,12 +1168,13 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     if (h == INVALID_HANDLE_VALUE) return errno_from_win(GetLastError());
     BY_HANDLE_FILE_INFORMATION fi;
     GetFileInformationByHandle(h, &fi);
-    CloseHandle(h);
     // by the full path, as an open file's (do_open): a relative one doesn't say it is under the root, and the file had
     // another device by its path than by its fd. copyfile compares them after its open (cp -Rp: "Bad file descriptor").
     char full[LD_PATH];
     DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
     fill_stat(st, &fi, fn && fn < sizeof full ? full : wp, FD_FILE);
+    change_time(h, st);
+    CloseHandle(h);
     if (sock) st->st_mode = (uint16_t)(0140000 | 0755);            // S_IFSOCK
     return 0;
 }
@@ -1542,14 +1551,41 @@ static int dir_fifo(const fdent *e, const WIN32_FIND_DATAW *fd, const char *name
     snprintf(wp, sizeof wp, "%s\\%s", e->path, name);
     return (ntfs_meta_get(wp).mode & MODE_FIFO) != 0;
 }
-static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep) {
-    WCHAR pat[LD_PATH + 8];
-    WCHAR *w = wide_long(e->path);
-    _snwprintf(pat, LD_PATH + 8, L"%s\\*", w);
+// A folder's entries, with what FindFirstFile leaves out: each one's file id and change time. The ids were made up
+// (3, 4, 5...), and Finder, which finds a file again by its id, got others than stat's.
+typedef struct { HANDLE h; int more; uint8_t *buf, *at; uint64_t id; LARGE_INTEGER change; } dirit;
+static int dirit_next(dirit *d, WIN32_FIND_DATAW *fd) {
+    if (!d->at) {
+        if (!GetFileInformationByHandleEx(d->h, d->more ? FileIdBothDirectoryInfo : FileIdBothDirectoryRestartInfo, d->buf, 65536)) return 0;
+        d->more = 1; d->at = d->buf;
+    }
+    const FILE_ID_BOTH_DIR_INFO *i = (const FILE_ID_BOTH_DIR_INFO *)d->at;
+    size_t l = i->FileNameLength / 2 < MAX_PATH - 1 ? i->FileNameLength / 2 : MAX_PATH - 1;
+    memcpy(fd->cFileName, i->FileName, l * 2); fd->cFileName[l] = 0;
+    fd->dwFileAttributes = i->FileAttributes;
+    fd->dwReserved0 = i->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? i->EaSize : 0;     // (the tag is there)
+    fd->nFileSizeLow = i->EndOfFile.LowPart; fd->nFileSizeHigh = (DWORD)i->EndOfFile.HighPart;
+    memcpy(&fd->ftCreationTime, &i->CreationTime, 8); memcpy(&fd->ftLastAccessTime, &i->LastAccessTime, 8); memcpy(&fd->ftLastWriteTime, &i->LastWriteTime, 8);
+    d->id = (uint64_t)i->FileId.QuadPart; d->change = i->ChangeTime;
+    d->at = i->NextEntryOffset ? d->at + i->NextEntryOffset : NULL;
+    return 1;
+}
+static void dirit_close(dirit *d) { CloseHandle(d->h); free(d->buf); }
+static int dirit_open(dirit *d, const char *path, WIN32_FIND_DATAW *fd) {      // 1: *fd is the first entry
+    WCHAR *w = wide_long(path);
+    memset(d, 0, sizeof *d);
+    d->h = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(w);
+    if (d->h == INVALID_HANDLE_VALUE) return 0;
+    d->buf = malloc(65536);
+    if (dirit_next(d, fd)) return 1;
+    dirit_close(d);
+    return 0;
+}
+static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep) {
     WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(pat, &fd);
-    if (f == INVALID_HANDLE_VALUE) return 0;
+    dirit f;
+    if (!dirit_open(&f, e->path, &fd)) return 0;
     uint64_t idx = 0, used = 0;
     int full = 0;
     do {
@@ -1563,7 +1599,7 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
         if (used + reclen > n) { idx--; full = 1; break; }
         uint8_t *r = buf + used;
         memset(r, 0, reclen);
-        *(uint64_t *)r = idx + 1;                           // fake but stable-enough inode
+        *(uint64_t *)r = idx == 1 && !_stricmp(e->path, root) ? 2 : f.id;   // as stat's (/ itself: 2)
         *(uint64_t *)(r + 8) = idx;
         *(uint16_t *)(r + 16) = reclen;
         *(uint16_t *)(r + 18) = (uint16_t)nl;
@@ -1571,8 +1607,8 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
         memcpy(r + 21, name, (size_t)nl + 1);
         used += reclen;
         e->dir_pos = idx;
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
+    } while (dirit_next(&f, &fd));
+    dirit_close(&f);
     int k = e->dir_pos >= DEV_POS ? (int)(e->dir_pos - DEV_POS) : 0;
     for (char name[32]; !full && is_dev_dir(e) && dev_entry(&k, name, sizeof name); ) {
         uint16_t nl = (uint16_t)strlen(name), reclen = (uint16_t)((21 + nl + 1 + 7) & ~7);
@@ -1989,13 +2025,9 @@ uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st
 
 static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, uint64_t opts, int *err) {
     if (!bsd_attrs_supported(al, opts)) { *err = D_EINVAL; return -1; }
-    WCHAR pat[LD_PATH + 8];
-    WCHAR *w = wide_long(e->path);
-    _snwprintf(pat, LD_PATH + 8, L"%s\\*", w);
-    free(w);
     WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(pat, &fd);
-    if (f == INVALID_HANDLE_VALUE) return 0;
+    dirit f;
+    if (!dirit_open(&f, e->path, &fd)) return 0;
     uint64_t idx = 0, used = 0;
     int full = 0;
     int64_t count = 0;
@@ -2016,11 +2048,12 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
         fi.ftCreationTime = fd.ftCreationTime; fi.ftLastAccessTime = fd.ftLastAccessTime; fi.ftLastWriteTime = fd.ftLastWriteTime;
         fi.nFileSizeHigh = fd.nFileSizeHigh; fi.nFileSizeLow = fd.nFileSizeLow;
         fi.nNumberOfLinks = 1;
-        fi.nFileIndexLow = (DWORD)(idx + 2);
+        fi.nFileIndexLow = (DWORD)f.id; fi.nFileIndexHigh = (DWORD)(f.id >> 32);
         d_stat64 st;
-        int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         int lnk = nl > 13 && !strcmp(name + nl - 13, LINK_SUFFIX);   // nl counts the NUL
-        fill_stat(&st, &fi, (is_dir || lnk) ? NULL : wp, FD_FILE);
+        fill_stat(&st, &fi, lnk ? NULL : wp, FD_FILE);
+        if (lnk) { extern uint32_t vfs_group_dev(void); st.st_dev = (int32_t)vfs_group_dev(); }
+        if (f.change.QuadPart > 0) st.st_ctimespec = ft_to_ts((FILETIME){ f.change.LowPart, (DWORD)f.change.HighPart });
         if (lnk) {
             nl -= 12; name[nl - 1] = 0;
             st.st_mode = S_IFLNK | 0755;
@@ -2038,8 +2071,8 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
         used += o;
         count++;
         e->dir_pos = idx;
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
+    } while (dirit_next(&f, &fd));
+    dirit_close(&f);
     int k = e->dir_pos >= DEV_POS ? (int)(e->dir_pos - DEV_POS) : 0;
     for (char name[32]; !full && is_dev_dir(e) && dev_entry(&k, name, sizeof name); ) {
         char p[48]; d_stat64 st; uint8_t ent[1400];
@@ -3849,6 +3882,7 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         memset(&fi, 0, sizeof fi);
         if (e->kind == FD_FILE || e->kind == FD_DIR) GetFileInformationByHandle(e->h, &fi);
         fill_stat((d_stat64 *)a2, &fi, e->path, e->kind);
+        if (e->kind == FD_FILE || e->kind == FD_DIR) change_time(e->h, (d_stat64 *)a2);
         if (IS_PTY(e)) { d_stat64 *st = (d_stat64 *)a2; st->st_mode = 020620; st->st_rdev = pty_rdev(e); st->st_size = 0; }
         if (e->kind == FD_SHM) {
             d_stat64 *st = (d_stat64 *)a2;
