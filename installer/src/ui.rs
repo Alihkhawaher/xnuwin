@@ -53,7 +53,7 @@ fn judge(s: &str) -> (String, bool) {
     if p.to_string_lossy().len() > 60 { return ("Please choose a shorter folder name.".into(), false); }
     let Some(d) = drive(&p) else { return ("This drive cannot be used.".into(), false) };
     if !d.ntfs { return ("This drive is not formatted as NTFS. Please choose another one.".into(), false); }
-    if p.join("installed.txt").exists() { return (format!("There is a Mac in {} already. Installing updates it; your files in it stay.", p.display()), true); }
+    if crate::mac::installed(&p) { return (format!("There is a Mac in {} already. Installing updates it; your files in it stay.", p.display()), true); }
     let need = steps::needs(&p);        // (an installation that was stopped goes on)
     if d.free < need { return (format!("Not enough room: it needs {} free while it installs, and this drive has {}.", gb(need), gb(d.free)), false); }
     if need < steps::ROOM { return (format!("The installation in {} was not finished. Install goes on where it stopped.", p.display()), true); }

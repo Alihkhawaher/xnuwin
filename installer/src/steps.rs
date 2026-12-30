@@ -1,5 +1,5 @@
 // The installation, step by step. Each step is skipped when its result is there already, so one that stopped goes on.
-use crate::{get, mac::Mac, win::*};
+use crate::{get, mac::{note, Mac}, win::*};
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::Compression::*;
@@ -49,7 +49,7 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
     unpack(&dir.join("xnuwin"))?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != dir.join("Mac.exe") { copy(me, dir.join("Mac.exe"))?; }
-    fs::write(dir.join("account.txt"), &m.user).map_err(io(dir))?;
+    let kept = root.join(".xnuwin"); fs::create_dir_all(&kept).map_err(io(&kept))?; fs::write(note(dir, "account.txt"), &m.user).map_err(io(&kept))?;
 
     let setup = out.join("xnuwin-setup.exe");
     let zip = work.join("update.zip");
@@ -144,7 +144,7 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
 
     // 5. the first start, which sets up the rest
     m.start(&|f, s| say(5, "Starting your Mac for the first time", f, s))?;
-    fs::write(dir.join("installed.txt"), env!("CARGO_PKG_VERSION")).map_err(io(dir))?;
+    fs::write(note(dir, "installed.txt"), env!("CARGO_PKG_VERSION")).map_err(io(dir))?;
     let _ = fs::remove_dir_all(&work);
     log("installed"); Ok(())
 }
@@ -159,6 +159,5 @@ pub fn remove(dir: &Path, say: &dyn Fn(f64, String)) -> R<()> {
         for i in 0..4 { if !p.exists() { break; } let r = fs::remove_dir_all(&p); if let Err(e) = r { if i == 3 { return Err(format!("{} could not be deleted: {e}", p.display())); } nap(1500); } }
         say(0.8, "Deleting its files".into());
     }
-    for f in ["account.txt", "installed.txt", "window.txt"] { let _ = fs::remove_file(m.dir.join(f)); }
     Ok(())
 }

@@ -1,4 +1,4 @@
-// The Mac in its folder:   DIR\Mac.exe   DIR\xnuwin (our programs)   DIR\root (macOS)   DIR\logs
+// The Mac in its folder:   DIR\Mac.exe   DIR\xnuwin (our programs)   DIR\root (macOS; what this program notes is in its .xnuwin)   DIR\logs
 // Starting it: the server (it opens the window), launchd as process 1, the login, the desktop's agents, Finder's window.
 use crate::win::*;
 use std::net::Ipv4Addr;
@@ -12,11 +12,20 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 pub struct Mac { pub dir: PathBuf, pub user: String }
 pub type Say<'a> = &'a dyn Fn(f64, String);
 
+/// The three small files this program keeps: account.txt, installed.txt, window.txt. Nothing lies loose beside Mac.exe;
+/// version 0.2.0 had them there, those are moved in.
+pub fn note(dir: &Path, name: &str) -> PathBuf {
+    let (new, old) = (dir.join(r"root\.xnuwin").join(name), dir.join(name));
+    if old.exists() && new.parent().is_some_and(Path::exists) { if new.exists() { let _ = std::fs::remove_file(&old); } else { let _ = std::fs::rename(&old, &new); } }
+    new
+}
+pub fn installed(dir: &Path) -> bool { note(dir, "installed.txt").exists() }
+
 impl Mac {
     pub fn at(dir: &Path) -> Mac {
         let dir = std::fs::canonicalize(dir).map(|p| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(dir.into());
         // the account: Windows' user name in the letters macOS allows, kept from the installation
-        let kept = std::fs::read_to_string(dir.join("account.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let kept = std::fs::read_to_string(note(&dir, "account.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let user = kept.unwrap_or_else(|| {
             let u: String = std::env::var("USERNAME").unwrap_or_default().to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(*c)).collect();
             let u = u.trim_start_matches(|c: char| !c.is_ascii_lowercase()).to_string();
@@ -27,7 +36,7 @@ impl Mac {
     pub fn root(&self) -> PathBuf { self.dir.join("root") }
     pub fn out(&self) -> PathBuf { self.dir.join(r"xnuwin\out") }
     pub fn logs(&self) -> PathBuf { self.dir.join("logs") }
-    pub fn installed(&self) -> bool { self.dir.join("installed.txt").exists() }
+    pub fn installed(&self) -> bool { installed(&self.dir) }
     pub fn runs(&self) -> bool { running(&self.out()).iter().any(|p| p.1.to_lowercase().starts_with("xnuwin-server")) }
 
     /// A macOS program (root: as root), its output in the logs
@@ -79,9 +88,9 @@ impl Mac {
             let _ = std::fs::write(f, dns.iter().map(|d| format!("nameserver {d}\n")).collect::<String>());
         }
         // the server, then launchd
-        let mode = std::fs::read_to_string(self.dir.join("window.txt")).unwrap_or("fit".into());
+        let mode = std::fs::read_to_string(note(&self.dir, "window.txt")).unwrap_or("fit".into());
         hidden(&out.join("xnuwin-server.exe"), &root, &logs, "server").arg("--root").arg(&root)
-            .env("XNUWIN_ROOT", &root).env("XNUWIN_DISPLAY_MODE", mode.trim()).env("XNUWIN_DISPLAY_BEHIND", "1").spawn().map_err(|e| format!("The Mac's server could not start: {e}"))?;
+            .env("XNUWIN_ROOT", &root).env("XNUWIN_DISPLAY_MODE", mode.trim()).env("XNUWIN_DISPLAY_BEHIND", "1").env("XNUWIN_DISPLAY_ICON", self.dir.join("Mac.exe")).spawn().map_err(|e| format!("The Mac's server could not start: {e}"))?;
         nap(2000);
         step(0.05, "Preparing Apple's libraries");
         self.done(false, "first", &["/usr/bin/true"], 300);        // waits while the server prepares the shared cache

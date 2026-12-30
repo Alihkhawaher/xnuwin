@@ -16,7 +16,7 @@ fn main() {
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     if let Some(to) = opt("--to") { std::process::exit(quiet(Path::new(&to), opt("--from").map(PathBuf::from), opt("--url"))); }
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let there = here.join("installed.txt").exists();
+    let there = mac::installed(&here);
     if there { log_to(here.join(r"logs\start.log")); }
     match a.first().map(String::as_str) {
         Some("stop") if there => { ui::stop(&here); }

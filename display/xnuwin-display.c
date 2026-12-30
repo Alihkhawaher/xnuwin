@@ -477,9 +477,18 @@ int main(int argc, char **argv) {
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"xnuwin-display";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    // XNUWIN_DISPLAY_ICON=<program>: the window has that program's icon, in the title and on the taskbar (Mac.exe gives its own)
+    const char *ip = getenv("XNUWIN_DISPLAY_ICON"); HMODULE im = ip && *ip ? LoadLibraryExA(ip, NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) : NULL;
+    HICON small = NULL;
+    if (im) {
+        wc.hIcon = (HICON)LoadImageW(im, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+        small = (HICON)LoadImageW(im, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        FreeLibrary(im);
+    }
     RegisterClassW(&wc);
     wnd = CreateWindowExW(0, wc.lpszClassName, L"xnuwin", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480,
                           NULL, NULL, wc.hInstance, NULL);
+    if (small) SendMessageW(wnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
     if (!seam_path[0]) { ShowWindow(wnd, SW_SHOWNOACTIVATE); if (!test) note_open(wc.hInstance); }
     else seamless_init(seam_path, hdr, view, push);
 
