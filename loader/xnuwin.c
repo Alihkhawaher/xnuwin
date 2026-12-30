@@ -286,6 +286,11 @@ static int listens(const char *name) {
     for (int i = 0; i < (int)(sizeof l / sizeof *l); i++) if (!strcmp(name, l[i])) return 1;
     return 0;
 }
+// sock.c: this process is one of Apple's services that take connections from other Macs and iPhones (AirPlay, Handoff,
+// AirDrop): nothing for them here, and Windows' firewall asks the user about each. They listen inside the PC only;
+// XNUWIN_LAN=1: on the network. Programs of the user's own always do as they ask.
+static int apple_listener;
+int xnuwin_local_only(void) { return apple_listener; }
 // The file to start macOS's program prog by. (prog NULL, a fork's child: the one this process runs from)
 static const char *exe_for(const char *prog, char *out, size_t n) {
     // These take connections from the network from the start: Windows' firewall asks once for each file name, so they
@@ -576,5 +581,6 @@ int main(int argc, char **argv) {
     }
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
     tmark("to dyld");
+    { const char *s = strrchr(mac, '/'), *lan = getenv("XNUWIN_LAN"); apple_listener = listens(s ? s + 1 : mac) && !(lan && *lan == '1'); }
     xnuwin_dyld_boot(b, root_dir, exe, mac, ac, av, g_envp, apple);   // never returns
 }

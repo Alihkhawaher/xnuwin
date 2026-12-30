@@ -730,6 +730,12 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
         if (bad_fd(a1, &e, err)) return 1;
         struct sockaddr_storage ss; int sl;
         if (!addr_in((const uint8_t *)a2, (uint32_t)a3, &ss, &sl, err)) return 1;
+        extern int xnuwin_local_only(void);
+        if (xnuwin_local_only()) {                         // one of Apple's listeners (xnuwin.c): "any address" is this PC only
+            struct sockaddr_in *v4 = (struct sockaddr_in *)&ss; struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&ss;
+            if (ss.ss_family == AF_INET && !v4->sin_addr.s_addr) v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            else if (ss.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)) v6->sin6_addr = in6addr_loopback;
+        }
         if (bind(sk(e), (struct sockaddr *)&ss, sl)) *err = last_errno();
         return 1;
     }
