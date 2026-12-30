@@ -401,8 +401,48 @@ static void big_alloc_log(const char *how, uint64_t size, DWORD prot, int lazy, 
     fprintf(stderr, "[xnuwin] big alloc %s: %llu MB, prot 0x%lx, %s, flags 0x%llx, caller %p\n", how, (unsigned long long)(size >> 20),
             prot, lazy ? "reserved" : "committed", (unsigned long long)flags, gf ? (void *)gf[0] : NULL);
 }
+// The window server's large blocks: given back, kept for the next of their size. Drawing without a GPU it takes megabytes for
+// each piece of the screen and gives them back at once, about 30 times for one picture of a video in a window, and Windows
+// clears and hands out new memory page by page: 2.2 GB, 560,000 page faults a second, the most of its time.
+#define KEEP_MIN (256u << 10)
+#define KEEP_MAX (160u << 20)
+int is_window_server(void);            // inject.c
+static struct { uint8_t *p; uint64_t size, when; } kept[32];
+static uint64_t kept_bytes, kept_clock;
+static SRWLOCK kept_lk = SRWLOCK_INIT;
+static void *kept_take(uint64_t size) {
+    uint8_t *p = NULL;
+    size = (size + 0xFFF) & ~0xFFFull;
+    if (size < KEEP_MIN || !is_window_server()) return NULL;
+    AcquireSRWLockExclusive(&kept_lk);
+    for (int i = 0; i < 32 && !p; i++)
+        if (kept[i].p && kept[i].size == size) { p = kept[i].p; kept[i].p = NULL; kept_bytes -= size; }
+    ReleaseSRWLockExclusive(&kept_lk);
+    if (p) memset(p, 0, size);         // new memory is empty
+    return p;
+}
+// A whole allocation is given back: 1 if it is kept (private, all there, plainly readable and writable)
+static int kept_give(uint64_t base, uint64_t size) {
+    MEMORY_BASIC_INFORMATION m;
+    uint8_t *out[32]; int n = 0, at = -1;
+    if (size < KEEP_MIN || size > KEEP_MAX / 2 || !is_window_server() || !VirtualQuery((void *)base, &m, sizeof m) || m.RegionSize != size ||
+        m.State != MEM_COMMIT || m.Type != MEM_PRIVATE || m.Protect != PAGE_READWRITE) return 0;
+    AcquireSRWLockExclusive(&kept_lk);
+    for (;;) {                         // the longest unused ones go, for a free place and to stay within KEEP_MAX
+        int old = -1; at = -1;
+        for (int i = 0; i < 32; i++) if (!kept[i].p) at = i; else if (old < 0 || kept[i].when < kept[old].when) old = i;
+        if (at >= 0 && kept_bytes + size <= KEEP_MAX) break;
+        out[n++] = kept[old].p; kept_bytes -= kept[old].size; kept[old].p = NULL;
+    }
+    kept[at].p = (uint8_t *)base; kept[at].size = size; kept[at].when = ++kept_clock; kept_bytes += size;
+    ReleaseSRWLockExclusive(&kept_lk);
+    while (n) VirtualFree(out[--n], 0, MEM_RELEASE);
+    return 1;
+}
 static void *vm_alloc(void *want, uint64_t size, DWORD prot, int lazy) {
     big_alloc_log("vm_alloc", size, prot, lazy, 0);
+    void *k = !want && !lazy && prot == PAGE_READWRITE ? kept_take(size) : NULL;
+    if (k) { mem_track((uint64_t)k, size, MR_ANON); return k; }
     void *p = place_alloc(want, size, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, lazy ? PAGE_NOACCESS : prot);
     if (p && lazy) mem_track_lazy((uint64_t)p, size, prot);
     else if (p) mem_track((uint64_t)p, size, MR_ANON);    // fork copies it (the pages written: write watch)
@@ -1093,7 +1133,7 @@ static int vm_free(uint64_t addr, uint64_t size) {
         end = (uint64_t)mbi.BaseAddress + mbi.RegionSize;           // the whole allocation
     // all of it: release. Part of it (libpthread frees a thread's stack but keeps
     // its pthread struct for the joiner, in the same allocation): decommit just that.
-    if (addr == base && addr + size >= end) { mem_untrack(addr); return VirtualFree((void *)addr, 0, MEM_RELEASE); }
+    if (addr == base && addr + size >= end) { mem_untrack(addr); return kept_give(base, end - base) || VirtualFree((void *)addr, 0, MEM_RELEASE); }
     return VirtualFree((void *)addr, size, MEM_DECOMMIT);
 }
 

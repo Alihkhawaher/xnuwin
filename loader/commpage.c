@@ -92,9 +92,12 @@ static uint32_t nt_scale;
 uint64_t commpage_mach_time(void) {
     return (uint64_t)(((unsigned __int128)(__rdtsc() - nt_tsc_base) * nt_scale) >> 32) + nt_ns_base;
 }
+// The window server is told of 4 at most (XNUWIN_WS_NCPU): drawing without a GPU, it wakes a thread for each processor for
+// every small piece, and with 36 the waking took longer than the drawing (a 30 a second video in a window: 19; 8: 27; 4: 30).
 unsigned mac_ncpu(void) {
     static unsigned n;
-    if (!n) { SYSTEM_INFO si; GetSystemInfo(&si); const char *e = getenv("XNUWIN_NCPU"); unsigned most = e ? (unsigned)atoi(e) : 0; n = most && most < si.dwNumberOfProcessors ? most : si.dwNumberOfProcessors; }
+    if (!n) { SYSTEM_INFO si; GetSystemInfo(&si); extern int is_window_server(void); int ws = is_window_server(); const char *e = ws ? getenv("XNUWIN_WS_NCPU") : NULL; if (!e) e = getenv("XNUWIN_NCPU");
+        unsigned most = e ? (unsigned)atoi(e) : ws ? 4 : 0; n = most && most < si.dwNumberOfProcessors ? most : si.dwNumberOfProcessors; }
     return n;
 }
 

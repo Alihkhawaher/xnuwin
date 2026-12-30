@@ -290,6 +290,11 @@ apply:
     free(scanned);
 }
 
+int is_window_server(void) {
+    static int ws = -1;
+    if (ws < 0) ws = strstr(GetCommandLineA(), "/WindowServer\"") != NULL;
+    return ws;
+}
 // The sites inside [file_off, file_off + len) of a file, whose bytes there are at p
 void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len) {
     if (!kinds || n <= 0) return;
