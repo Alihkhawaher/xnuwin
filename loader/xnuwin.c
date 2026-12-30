@@ -106,6 +106,31 @@ void xnuwin_crash_info(void) {
         }
     }
 }
+// Touches of memory that is not there yet (or away for a moment) are answered before Windows looks for a handler: its search
+// takes a lock, and a thread that has to wait for that lock leaves its thread id from the TEB, where macOS keeps TSD slot 9:
+// the wake-up went to nobody, and two threads touching new memory at the same moment could stand still for good.
+// KiUserExceptionDispatcher first calls a pointer of ntdll's own (Wow64PrepareForException), unused in a 64-bit program.
+// Nothing here may touch the TEB, which may hold macOS's TSD.
+static LONG (NTAPI *pNtContinue)(CONTEXT *, BOOLEAN);
+static int early_fault(const EXCEPTION_RECORD *r) {
+    extern int shreg_first_write(uint64_t a);
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return 0;
+    uint64_t kind = r->ExceptionInformation[0], a = r->ExceptionInformation[1];
+    return (kind == 1 && shreg_first_write(a)) || mem_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
+}
+static void WINAPI before_dispatch(EXCEPTION_RECORD *r, CONTEXT *c) { if (early_fault(r)) pNtContinue(c, FALSE); }
+static void hook_dispatch(void) {
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    const uint8_t *k = (const uint8_t *)(uintptr_t)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    pNtContinue = (void *)GetProcAddress(nt, "NtContinue");
+    if (!k || !pNtContinue || k[0] != 0xFC || k[1] != 0x48 || k[2] != 0x8B || k[3] != 0x05 || k[8] != 0x48 || k[9] != 0x85 || k[10] != 0xC0) {   // cld; mov x(%rip),%rax; test %rax,%rax
+        VLOG("KiUserExceptionDispatcher looks different here: faults go through Windows' handlers\n"); return; }
+    int32_t d; memcpy(&d, k + 4, 4);
+    void **at = (void **)(uintptr_t)(k + 8 + d); DWORD old;
+    if (*at || !VirtualProtect(at, 8, PAGE_READWRITE, &old)) return;
+    *at = (void *)(uintptr_t)before_dispatch;
+    VirtualProtect(at, 8, old, &old);
+}
 static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // first: a first write to a page of the shared cache's data, from any code (shreg.c: "the data"). Nothing here
     // may touch the TEB, which may hold macOS's TSD.
@@ -406,6 +431,7 @@ int main(int argc, char **argv) {
     tls_idx = TlsAlloc();
     if (tls_idx >= 64) DIE("TLS index %lu outside TEB TlsSlots\n", tls_idx);
     AddVectoredExceptionHandler(1, veh);
+    hook_dispatch();
     watch_init();
     kern_init();
     if (sigstate) sig_set_exec_state(sigstate);   // execve: our pid etc. (before the server hears from us)
