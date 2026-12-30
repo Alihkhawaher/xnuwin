@@ -29,6 +29,7 @@ $MAC -bundle -o out/XnuwinHID.plugin/Contents/MacOS/XnuwinHID hid/XnuwinHID.c te
 cp hid/Info.plist out/XnuwinHID.plugin/Contents/Info.plist
 mkdir -p out/XnuwinSound.driver/Contents/MacOS; cp sound/Info.plist out/XnuwinSound.driver/Contents/Info.plist
 $MAC -bundle -Wl,-adhoc_codesign -o out/XnuwinSound.driver/Contents/MacOS/XnuwinSound sound/XnuwinSound.c test/libSystem.tbd   # sound output: /Library/Audio/Plug-Ins/HAL
+CLANG=clang LD64=ld64.lld bash gl/build.sh out/gl && cp out/gl/XnuwinGL.dylib out/          # OpenGL on the PC's graphics card
 $MAC -Wl,-e,_main -o out/xnuwin-dnssd helper/dnssd.c test/libSystem.tbd          # host names for Network.framework
 $MAC -Wl,-e,_main -o out/xnuwin-mds session/mds.c test/libSystem.tbd             # Spotlight's server: no results
 cc -O1 -Wall -o /tmp/entitle tools/entitle.c                                     # (runs here: adds entitlements)

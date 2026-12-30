@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds XnuwinGL.dylib and its test, with no SDK and no Apple files:   CLANG=clang LD64=ld64.lld PY=python build.sh OUT
-set -e; cd "$(dirname "$0")"; O=$1; mkdir -p "$O"; ${PY:-python3} gen.py gltable.txt > "$O/stubs.h"
+set -e; mkdir -p "$1"; O=$(cd "$1" && pwd); cd "$(dirname "$0")"; ${PY:-python3} gen.py gltable.txt > "$O/stubs.h"
 printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: /usr/lib/libSystem.B.dylib\nexports:\n  - targets: [ x86_64-macos ]\n    symbols: [ dyld_stub_binder, _exit, _printf ]\n...\n' > "$O/libSystem.tbd"
 F="--target=x86_64-apple-macos12 -O2 -ffreestanding -fno-stack-protector -Wall -Wno-misleading-indentation -Wno-incompatible-library-redeclaration -Wno-unused -Wno-deprecated-non-prototype"
 L="-arch x86_64 -platform_version macos 12.0 15.0 -undefined dynamic_lookup -adhoc_codesign"
