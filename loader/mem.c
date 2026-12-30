@@ -205,8 +205,10 @@ void mem_commit_lazy(uint64_t below) {       // the regions smaller than this, w
 }
 void mem_prepare(uint64_t addr, uint64_t len, int write) {
     extern void shreg_arm(uint64_t, uint64_t);
+    extern int bsd_grow_fault(uint64_t);
     if (!len) return;
     mem_commit_range(addr, len);
+    bsd_grow_fault(addr + len - 1);
     if (write) shreg_arm(addr, len);
 }
 

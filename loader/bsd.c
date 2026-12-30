@@ -5103,10 +5103,11 @@ static DWORD prot_to_win(int p) {
 // MAP_SHARED of a file on the disk is a view too, a writable one when the file is open for writing: what is written
 // there is the file's, as every other mapping and read of it sees at once. (It was a private copy, and nothing written
 // to it reached the file: iconservicesagent's icon store stayed all zeros; linkers write their output this way.)
-typedef struct { uint64_t addr, len, base, secoff; HANDLE sec; int shared; } fview;   // base: the view (64 KB below addr); shared: 1 read, 2 write
+typedef struct { uint64_t addr, len, base, secoff; HANDLE sec; int shared; } fview;   // base: the view (64 KB below addr); shared: 1 read, 2 write, 3 write and growing
 #define FVIEW_MAX 512
 static fview fviews[FVIEW_MAX];
 static SRWLOCK fview_lock = SRWLOCK_INIT;
+static void grow_drop(uint64_t addr);
 // a view of [off, off + len) of sec (a duplicate of it is kept); at 'want' if not 0 (a fork child): the address
 static uint8_t *fview_map(HANDLE sec, uint64_t off, uint64_t len, uint64_t want_base, int shared) {
     uint64_t soff = off & ~0xFFFFull, vlen = off - soff + len;
@@ -5131,8 +5132,8 @@ int bsd_fview_free(uint64_t addr, uint64_t len) {
         fview *f = &fviews[i];
         if (!f->addr || addr < f->addr || addr >= f->addr + f->len) continue;
         hit = 1;
-        if (addr == f->addr && addr + ((len + 0xFFF) & ~0xFFFull) >= f->addr + f->len) {
-            UnmapViewOfFile((void *)f->base); CloseHandle(f->sec);
+        if (addr == f->addr && addr + ((len + 0xFFF) & ~0xFFFull) + (f->shared == 3 ? 0xFFFF : 0) >= f->addr + f->len) {
+            if (f->shared == 3) grow_drop(f->addr); else { UnmapViewOfFile((void *)f->base); CloseHandle(f->sec); }
             memset(f, 0, sizeof *f);
         }
         break;
@@ -5149,6 +5150,7 @@ static int fview_private(uint64_t addr, uint64_t len, int all) {
     for (int i = 0; i < FVIEW_MAX; i++) {
         fview *f = &fviews[i];
         if (!f->addr || addr + len <= f->addr || addr >= f->addr + f->len || (f->shared && !all)) continue;
+        if (f->shared == 3) { r = -1; break; }              // (a view that grows with its file: not cut up)
         uint64_t end = f->addr + f->len, base = f->base;
         uint8_t *tmp = malloc((size_t)(end - base));
         if (!tmp) { r = -1; break; }
@@ -5175,6 +5177,7 @@ HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off) 
     for (int i = 0; i < FVIEW_MAX && !h; i++) {
         fview *f = &fviews[i];
         if (!f->addr || addr < f->addr || addr >= f->addr + f->len) continue;
+        if (f->shared == 3) break;
         if (!copy) {
             *off = f->secoff + (addr - f->addr);
             DuplicateHandle(GetCurrentProcess(), f->sec, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -5191,12 +5194,108 @@ HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off) 
     ReleaseSRWLockShared(&fview_lock);
     return h;
 }
+// MAP_SHARED for writing, longer than the file: a program maps the most its file may become and makes the file longer as
+// it needs it (QuickLook's thumbnail store: 500 MB over an empty file. As a copy that was 500 MB of commit, and no
+// thumbnail reached the disk). The view's addresses are reserved whole; what the file has is mapped, and the first touch
+// of a page the file has got since (mem_fault's way: only NT calls that leave the TEB alone) extends the section.
+typedef struct { volatile uint64_t addr; uint64_t len, known; HANDLE sec, file; } growview;
+static growview grows[8];
+static volatile LONG grow_lk;
+typedef LONG (NTAPI *NtCreateSection_t)(HANDLE *, ULONG, void *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+typedef LONG (NTAPI *NtMapViewOfSection_t)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, ULONG, ULONG, ULONG);
+typedef LONG (NTAPI *NtExtendSection_t)(HANDLE, LARGE_INTEGER *);
+typedef LONG (NTAPI *NtQueryInformationFile_t)(HANDLE, void *, void *, ULONG, ULONG);
+typedef LONG (NTAPI *NtFreeVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG);
+typedef LONG (NTAPI *NtQueryVirtualMemory_t)(HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
+static NtCreateSection_t nt_section; static NtMapViewOfSection_t nt_map; static NtExtendSection_t nt_extend;
+typedef LONG (NTAPI *NtProtectVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+static NtProtectVirtualMemory_t nt_protect; volatile LONG fault_grow_ro;
+static NtQueryInformationFile_t nt_file; static NtFreeVirtualMemory_t nt_free; static NtQueryVirtualMemory_t nt_vquery;
+static int grow_now(growview *g) {                         // the view gets all the file has now; 1: it got more
+    struct { LARGE_INTEGER alloc, end; ULONG links; BOOLEAN gone, dir; } si; void *io[2];
+    if (nt_file(g->file, io, &si, sizeof si, 5 /* FileStandardInformation */) < 0) return 0;
+    if ((uint64_t)si.end.QuadPart > g->len) si.end.QuadPart = (LONGLONG)g->len;
+    if ((uint64_t)si.end.QuadPart <= g->known) return 0;
+    if (g->sec) { if (nt_extend(g->sec, &si.end) < 0) return 0; }
+    else {                                                 // the file was empty (no section can be): the view, where its addresses are reserved
+        void *at = (void *)g->addr; SIZE_T all = 0, view = g->len; HANDLE sec = NULL;
+        if (nt_section(&sec, SECTION_ALL_ACCESS, NULL, &si.end, PAGE_READWRITE, SEC_COMMIT, g->file) < 0) return 0;
+        nt_free((HANDLE)-1, &at, &all, MEM_RELEASE);
+        at = (void *)g->addr;
+        if (nt_map(sec, (HANDLE)-1, &at, 0, 0, NULL, &view, 2 /* ViewUnmap */, MEM_RESERVE, PAGE_READWRITE) < 0) return 0;
+        g->sec = sec;
+    }
+    g->known = (uint64_t)si.end.QuadPart;
+    return 1;
+}
+// a touch of such a view (the exception handler), or a system call about to read or write there: 1, if it may go on
+int bsd_grow_fault(uint64_t addr) {
+    int ok = 0;
+    for (int i = 0; i < 8; i++) {
+        growview *g = &grows[i];
+        if (!g->addr || addr < g->addr || addr >= g->addr + g->len) continue;
+        while (InterlockedCompareExchange(&grow_lk, 1, 0)) YieldProcessor();
+        if (g->addr && addr >= g->addr) {
+            MEMORY_BASIC_INFORMATION m; SIZE_T got = 0;
+            grow_now(g);                                   // (or another thread just did)
+            ok = nt_vquery((HANDLE)-1, (void *)addr, 0, &m, sizeof m, &got) >= 0 && m.State == MEM_COMMIT;
+            // seen once: such a view read-only as a whole (a store of an earlier start, made longer), and the agent crashed
+            // writing to it. They are all mapped writable
+            if (ok && m.Protect != PAGE_READWRITE) {
+                void *at = (void *)(addr & ~0xFFFull); SIZE_T one = 0x1000; ULONG was;
+                ok = nt_protect((HANDLE)-1, &at, &one, PAGE_READWRITE, &was) >= 0;
+                InterlockedIncrement(&fault_grow_ro);
+            }
+        }
+        InterlockedExchange(&grow_lk, 0);
+        break;
+    }
+    return ok;
+}
+static void grow_drop(uint64_t addr) {
+    while (InterlockedCompareExchange(&grow_lk, 1, 0)) YieldProcessor();
+    for (int i = 0; i < 8; i++) if (grows[i].addr == addr) {
+        growview *g = &grows[i];
+        if (g->sec) { UnmapViewOfFile((void *)g->addr); CloseHandle(g->sec); } else VirtualFree((void *)g->addr, 0, MEM_RELEASE);
+        CloseHandle(g->file);
+        memset((void *)g, 0, sizeof *g);
+    }
+    InterlockedExchange(&grow_lk, 0);
+}
+static uint8_t *map_growing(fdent *e, uint64_t len) {
+    static SRWLOCK one = SRWLOCK_INIT;
+    uint8_t *r = NULL;
+    AcquireSRWLockExclusive(&one);
+    if (!nt_map) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        nt_section = (NtCreateSection_t)(void *)GetProcAddress(nt, "NtCreateSection"); nt_extend = (NtExtendSection_t)(void *)GetProcAddress(nt, "NtExtendSection");
+        nt_file = (NtQueryInformationFile_t)(void *)GetProcAddress(nt, "NtQueryInformationFile"); nt_free = (NtFreeVirtualMemory_t)(void *)GetProcAddress(nt, "NtFreeVirtualMemory");
+        nt_vquery = (NtQueryVirtualMemory_t)(void *)GetProcAddress(nt, "NtQueryVirtualMemory"); nt_protect = (NtProtectVirtualMemory_t)(void *)GetProcAddress(nt, "NtProtectVirtualMemory"); nt_map = (NtMapViewOfSection_t)(void *)GetProcAddress(nt, "NtMapViewOfSection");
+    }
+    int i = 0, k = 0;
+    while (i < 8 && grows[i].addr) i++;
+    HANDLE file = NULL;
+    len = (len + 0xFFFF) & ~0xFFFFull;
+    if (i < 8 && DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &file, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        r = place_alloc(NULL, (SIZE_T)len, MEM_RESERVE, PAGE_NOACCESS);
+        AcquireSRWLockExclusive(&fview_lock);
+        while (k < FVIEW_MAX && fviews[k].addr) k++;
+        if (r && k < FVIEW_MAX) {
+            fviews[k] = (fview){ (uint64_t)r, len, (uint64_t)r, 0, NULL, 3 };
+            grows[i].len = len; grows[i].known = 0; grows[i].sec = NULL; grows[i].file = file; grows[i].addr = (uint64_t)r;
+        } else { if (r) VirtualFree(r, 0, MEM_RELEASE); r = NULL; CloseHandle(file); }
+        ReleaseSRWLockExclusive(&fview_lock);
+        if (r) bsd_grow_fault((uint64_t)r);                // what the file has already
+    }
+    ReleaseSRWLockExclusive(&one);
+    return r;
+}
 // MAP_SHARED of a file on the disk. NULL: not possible as a view (past the file's end, or a fixed address within
 // memory that must stay): the caller makes a copy, as before.
 static uint8_t *map_shared_file(fdent *e, uint64_t addr, uint64_t len, int prot, int flags, uint64_t off) {
     LARGE_INTEGER fs;
-    if ((off & 0xFFF) || !GetFileSizeEx(e->h, &fs) || off >= (uint64_t)fs.QuadPart) return NULL;
-    if (off + len > (((uint64_t)fs.QuadPart + 0xFFF) & ~0xFFFull)) return NULL;
+    if ((off & 0xFFF) || !GetFileSizeEx(e->h, &fs) || (off && off >= (uint64_t)fs.QuadPart)) return NULL;
+    if (off + len > (((uint64_t)fs.QuadPart + 0xFFF) & ~0xFFFull)) return !off && (prot & 2) && !(flags & 0x10) && len >= 1 << 20 ? map_growing(e, len) : NULL;
     uint64_t vlen = off + len > (uint64_t)fs.QuadPart ? (uint64_t)fs.QuadPart - off : len, base = 0;
     int shared = 2;                    // the whole file as a section, writable if the file is open so
     HANDLE sec = CreateFileMappingW(e->h, NULL, PAGE_READWRITE, 0, 0, NULL);
@@ -5227,7 +5326,7 @@ int bsd_fview_export(fork_fview *out, int max) {
     int n = 0;
     AcquireSRWLockShared(&fview_lock);
     for (int i = 0; i < FVIEW_MAX && n < max; i++) {
-        if (!fviews[i].addr) continue;
+        if (!fviews[i].addr || fviews[i].shared == 3) continue;     // (a growing one: not in the child)
         SetHandleInformation(fviews[i].sec, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         out[n++] = (fork_fview){ fviews[i].addr, fviews[i].len, fviews[i].base, fviews[i].secoff, (uint64_t)fviews[i].sec, (uint32_t)fviews[i].shared, 0 };
         MEMORY_BASIC_INFORMATION m;
@@ -5238,7 +5337,7 @@ int bsd_fview_export(fork_fview *out, int max) {
 }
 void bsd_fview_uninherit(void) {       // the parent, once the child has started
     AcquireSRWLockShared(&fview_lock);
-    for (int i = 0; i < FVIEW_MAX; i++) if (fviews[i].addr) SetHandleInformation(fviews[i].sec, HANDLE_FLAG_INHERIT, 0);
+    for (int i = 0; i < FVIEW_MAX; i++) if (fviews[i].addr && fviews[i].sec) SetHandleInformation(fviews[i].sec, HANDLE_FLAG_INHERIT, 0);
     ReleaseSRWLockShared(&fview_lock);
 }
 // a fork child, first thing (before anything else takes the addresses): the parent's views, where they were

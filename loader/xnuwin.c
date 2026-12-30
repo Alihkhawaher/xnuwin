@@ -113,10 +113,10 @@ void xnuwin_crash_info(void) {
 // Nothing here may touch the TEB, which may hold macOS's TSD.
 static LONG (NTAPI *pNtContinue)(CONTEXT *, BOOLEAN);
 static int early_fault(const EXCEPTION_RECORD *r) {
-    extern int shreg_first_write(uint64_t a);
+    extern int shreg_first_write(uint64_t a), bsd_grow_fault(uint64_t a);
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return 0;
     uint64_t kind = r->ExceptionInformation[0], a = r->ExceptionInformation[1];
-    return (kind == 1 && shreg_first_write(a)) || mem_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
+    return (kind == 1 && shreg_first_write(a)) || mem_fault(a) || bsd_grow_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
 }
 static void WINAPI before_dispatch(EXCEPTION_RECORD *r, CONTEXT *c) { if (early_fault(r)) pNtContinue(c, FALSE); }
 static void hook_dispatch(void) {
@@ -139,6 +139,10 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
         shreg_first_write(ep->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
     // a first touch of lazily committed memory (mem.c), likewise
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && mem_fault(ep->ExceptionRecord->ExceptionInformation[1]))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    // a touch of a shared file mapping's page that the file has got since (bsd.c, map_growing), likewise
+    extern int bsd_grow_fault(uint64_t a);
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && bsd_grow_fault(ep->ExceptionRecord->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
     // a touch of memory that is being swapped for shared memory (kern.c, mem.c), likewise
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] <= 1 &&
