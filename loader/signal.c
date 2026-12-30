@@ -21,6 +21,7 @@
 //
 // A blocked syscall is cut short: waits include the thread's wake event, and
 // a pipe or console ReadFile is cancelled (CancelSynchronousIo).
+#include "mem.h"
 #include "bsd.h"
 #include <immintrin.h>
 #include <stdarg.h>
@@ -590,7 +591,7 @@ void sig_init(void) {
         box->pgid = xnuwin_pgid;
         bsd_tables(&box->tab);
         box->winpid = (LONG)GetCurrentProcessId();
-        box_thread = CreateThread(NULL, 64 * 1024, box_listener, NULL, 0, NULL);
+        box_thread = place_thread(box_listener, NULL);
     }
     SetConsoleCtrlHandler(on_ctrl, TRUE);
 }
@@ -984,7 +985,7 @@ int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int6
             static int winch_started;
             if (s == D_SIGWINCH && acts[s].handler > SIG_IGN && !winch_started) {
                 winch_started = 1;
-                CloseHandle(CreateThread(NULL, 64 * 1024, winch_watcher, NULL, 0, NULL));
+                CloseHandle(place_thread(winch_watcher, NULL));
             }
         }
         return 1;

@@ -8,13 +8,59 @@
 #include "mem.h"
 
 SRWLOCK place_lk = SRWLOCK_INIT;
-void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot) {
+// Memory macOS may later share (place_swap) is made of a placeholder: freed as one, its addresses stay reserved until the
+// shared view replaces it, so nothing of Windows' own (its heap, a thread's stack, a library) can land in between either.
+// Not to be had otherwise: ordinary private memory can't be freed to a placeholder. Windows 10 1803 and later.
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x4000
+#define MEM_RESERVE_PLACEHOLDER 0x40000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 2
+#endif
+typedef PVOID (WINAPI *place_va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+typedef PVOID (WINAPI *place_mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+static place_va2_t place_va2;
+static place_mv3_t place_mv3;
+static int place_have(void) {
+    static volatile LONG got;                  // 1: there, 2: not
+    if (!got) {
+        HMODULE k = GetModuleHandleA("kernelbase.dll");
+        place_va2 = (place_va2_t)(void *)GetProcAddress(k, "VirtualAlloc2");
+        place_mv3 = (place_mv3_t)(void *)GetProcAddress(k, "MapViewOfFile3");
+        InterlockedExchange(&got, place_va2 && place_mv3 ? 1 : 2);
+    }
+    return got == 1;
+}
+void *place_alloc_aligned(void *want, SIZE_T size, DWORD type, DWORD prot, uint64_t align) {
+    MEM_ADDRESS_REQUIREMENTS req = { 0 };
+    MEM_EXTENDED_PARAMETER ep = { 0 };
+    req.Alignment = (SIZE_T)align;
+    ep.Type = MemExtendedParameterAddressRequirements;
+    ep.Pointer = &req;
+    void *p = NULL, *at;
+    size = (size + 0xFFF) & ~(SIZE_T)0xFFF;
     AcquireSRWLockShared(&place_lk);
-    void *p = VirtualAlloc(want, size, type, prot);
+    if ((type & MEM_RESERVE) && !((uintptr_t)want & 0xFFFF) && place_have() &&
+        (at = place_va2(GetCurrentProcess(), want, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, align ? &ep : NULL, align ? 1 : 0))) {
+        p = place_va2(GetCurrentProcess(), at, size, type | MEM_REPLACE_PLACEHOLDER, prot, NULL, 0);
+        if (!p) { DWORD e = GetLastError(); VirtualFree(at, 0, MEM_RELEASE); SetLastError(e); }
+    } else if (!align) p = VirtualAlloc(want, size, type, prot);
     DWORD e = GetLastError();
     ReleaseSRWLockShared(&place_lk);
     SetLastError(e);
     return p;
+}
+void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot) { return place_alloc_aligned(want, size, type, prot, 0); }
+// The whole private allocation [base, base+size) becomes a view of sec, in one step for everybody else. 1: done;
+// 0: not such memory (a fork child's, a stack), nothing changed; -1: refused, the memory is there again, but empty.
+int place_swap(uint64_t base, uint64_t size, HANDLE sec) {
+    if (!place_have() || !VirtualFree((void *)base, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return 0;
+    if (place_mv3(sec, GetCurrentProcess(), (void *)base, 0, (SIZE_T)size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) == (void *)base) return 1;
+    DWORD e = GetLastError();
+    place_va2(GetCurrentProcess(), (void *)base, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+    SetLastError(e);
+    return -1;
 }
 HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg) {
     AcquireSRWLockShared(&place_lk);

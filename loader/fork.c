@@ -151,7 +151,7 @@ void xnuwin_add_child(DWORD pid, HANDLE h) {
     AcquireSRWLockExclusive(&child_lock);
     if (!children_changed) {
         children_changed = CreateEventA(NULL, FALSE, FALSE, NULL);
-        CloseHandle(CreateThread(NULL, 64 * 1024, child_watcher, NULL, 0, NULL));
+        CloseHandle(place_thread(child_watcher, NULL));
     }
     if (nchildren < 256) { children[nchildren].pid = pid / 4; children[nchildren].h = h; children[nchildren].noted = 0; nchildren++; }
     else CloseHandle(h);

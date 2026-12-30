@@ -10,6 +10,7 @@
 // files: less often; 300 files took about 1 % of a core or less). Watched folders cost nothing while nothing happens.
 //
 // One thread per process, started by the first watch, does it all.
+#include "mem.h"
 #include "bsd.h"
 
 #define NOTE_DELETE 0x001
@@ -242,7 +243,7 @@ vnw *vnw_add(int64_t fd, int *err) {
     AcquireSRWLockExclusive(&vlock);
     if (!port) {
         port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-        HANDLE t = port ? CreateThread(NULL, 64 * 1024, watcher, NULL, 0, NULL) : NULL;
+        HANDLE t = port ? place_thread(watcher, NULL) : NULL;
         if (!t) { if (port) CloseHandle(port); port = NULL; ReleaseSRWLockExclusive(&vlock); CloseHandle(h); *err = D_ENOMEM; return NULL; }
         CloseHandle(t);
     }

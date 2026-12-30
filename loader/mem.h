@@ -20,6 +20,8 @@ int mem_snapshot(mregion *out, int max);
 // allocation of xnuwin's that takes any free address waits for it, so none lands in the hole.
 extern SRWLOCK place_lk;
 void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot);
+void *place_alloc_aligned(void *want, SIZE_T size, DWORD type, DWORD prot, uint64_t align);
+int place_swap(uint64_t base, uint64_t size, HANDLE sec);
 void *place_map(HANDLE sec, DWORD access, uint64_t off, SIZE_T size, void *want);
 int place_begin(uint64_t base, uint64_t size);            // that memory is about to be swapped (place_lk held): its slot
 void place_end(int slot);

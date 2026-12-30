@@ -556,21 +556,13 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
     }
     if (!(flags & VM_FLAGS_ANYWHERE)) p = vm_alloc((void *)*addrp, size, prot, none || lazy_tag((uint32_t)flags));
     else if (mask <= 0xFFFF) p = vm_alloc(NULL, size, prot, none || lazy_tag((uint32_t)flags));   // Windows allocations are 64 KB aligned anyway
-    else {                             // larger alignment: VirtualAlloc2 address requirements
-        typedef PVOID (WINAPI *va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
-        static va2_t va2;
-        if (!va2) va2 = (va2_t)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
-        MEM_ADDRESS_REQUIREMENTS req = { 0 };
-        req.Alignment = mask + 1;
-        MEM_EXTENDED_PARAMETER ep = { 0 };
-        ep.Type = MemExtendedParameterAddressRequirements;
-        ep.Pointer = &req;
+    else {                             // larger alignment
         int lazy = none || lazy_tag((uint32_t)flags);       // malloc's regions come this way (1 MB aligned)
         big_alloc_log("aligned", size, prot, lazy, (uint64_t)flags | mask << 32);
-        if (va2) p = va2(GetCurrentProcess(), NULL, (size + mask) & ~mask, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                         lazy ? PAGE_NOACCESS : prot, &ep, 1);
-        if (p && lazy) mem_track_lazy((uint64_t)p, (size + mask) & ~mask, prot);
-        else if (p) mem_track((uint64_t)p, (size + mask) & ~mask, MR_ANON);
+        p = place_alloc_aligned(NULL, size, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                                lazy ? PAGE_NOACCESS : prot, mask + 1);
+        if (p && lazy) mem_track_lazy((uint64_t)p, size, prot);
+        else if (p) mem_track((uint64_t)p, size, MR_ANON);
     }
     if (!p) return KERN_NO_SPACE;
     *addrp = (uint64_t)p;
@@ -644,22 +636,27 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         ReleaseSRWLockExclusive(&last_lk);
         return sec;
     }
-    // the swap: free the private memory, map the section in its place. Nothing of xnuwin's allocates in between
-    // (place_lk): another thread's small allocation once took the hole, in coreservicesd, and the desktop never came.
-    // (A heap of Windows' own that grows still can, but that is rare.)
+    // the swap: free the private memory, map the section in its place (place_swap: in one step). Memory not made of a
+    // placeholder is away for a moment; nothing of xnuwin's allocates in between (place_lk): another thread's small
+    // allocation once took the hole, in coreservicesd, and the desktop never came. Nor does Windows' own heap.
     // Another thread that touches the memory meanwhile waits in place_fault; read-only first, so no write is missed.
     AcquireSRWLockExclusive(&place_lk);
+    mem_untrack(base);                     // before the heap is held: mem.c allocates under its own lock
+    HeapLock(GetProcessHeap());
     int slot = place_begin(base, sz);
     DWORD was;
     VirtualProtect((void *)base, (SIZE_T)sz, PAGE_READONLY, &was);
     memcpy(tmp, (void *)base, (size_t)sz);
-    mem_untrack(base);
-    int freed = VirtualFree((void *)base, 0, MEM_RELEASE);
-    DWORD ferr = freed ? 0 : GetLastError(), merr = 0;
-    if (!freed || MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, (SIZE_T)sz, (void *)base) != (void *)base) {
-        if (freed) merr = GetLastError();
-        void *back = VirtualAlloc((void *)base, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);   // put it back
-        if (back) { memcpy(back, tmp, (size_t)sz); mem_track(base, sz, MR_ANON); }
+    int done = place_swap(base, sz, sec);
+    if (!done) VLOG("shared memory: 0x%llx (0x%llx bytes) is not made of a placeholder\n", (unsigned long long)base, (unsigned long long)sz);
+    int freed = done || VirtualFree((void *)base, 0, MEM_RELEASE);
+    DWORD ferr = freed ? 0 : GetLastError(), merr = done < 0 ? GetLastError() : 0;
+    if (!freed || done < 0 || (!done && MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, (SIZE_T)sz, (void *)base) != (void *)base)) {
+        if (freed && !done) merr = GetLastError();
+        void *back = done < 0 ? (void *)base : VirtualAlloc((void *)base, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);   // put it back
+        HeapUnlock(GetProcessHeap());
+        if (back) memcpy(back, tmp, (size_t)sz);
+        if (back || !freed) mem_track(base, sz, MR_ANON);
         if (!freed || (back && prot != PAGE_READWRITE)) VirtualProtect((void *)base, (SIZE_T)sz, prot, &was);
         place_end(slot);
         ReleaseSRWLockExclusive(&place_lk);
@@ -671,6 +668,7 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     }
     if (prot != PAGE_READWRITE) VirtualProtect((void *)base, (SIZE_T)sz, prot, &was);
     place_end(slot);
+    HeapUnlock(GetProcessHeap());
     ReleaseSRWLockExclusive(&place_lk);
     UnmapViewOfFile(tmp);
     shared_add(base, sz, sec);

@@ -5302,7 +5302,7 @@ int bsd_mmap_file(int64_t fd, uint64_t addr, uint64_t len, int prot, int flags, 
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQuery((void *)addr, &m, sizeof m) && m.State != MEM_FREE)
             p = VirtualAlloc((void *)addr, sz, MEM_COMMIT, PAGE_READWRITE);       // inside an earlier reservation
-        else if ((p = VirtualAlloc((void *)addr, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
+        else if ((p = place_alloc((void *)addr, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
         if (p != (uint8_t *)addr) return D_ENOMEM;
     } else if ((p = place_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))) mem_track((uint64_t)p, sz, MR_ANON);
     if (!p) return D_ENOMEM;

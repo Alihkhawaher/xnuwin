@@ -447,7 +447,7 @@ static void port_arm(knote *k) {         // lock held
     if (pn_owner != GetCurrentProcessId()) {
         pn_owner = GetCurrentProcessId();
         pn_pipe = kern_connect();
-        HANDLE h = pn_pipe ? CreateThread(NULL, 64 * 1024, pn_watcher, NULL, 0, NULL) : NULL;
+        HANDLE h = pn_pipe ? place_thread(pn_watcher, NULL) : NULL;
         if (h) CloseHandle(h);
     }
     uint64_t a[3] = { 0, (uint32_t)k->kev.ident, k->pn_id }, o[4];
@@ -567,7 +567,7 @@ static DWORD WINAPI fd_main(LPVOID unused) {
 static void fd_arm(knote *k) {           // lock held: added, or enabled again
     k->farmed = 1; k->flast = -1;
     if (fd_owner != GetCurrentProcessId()) {
-        HANDLE h = CreateThread(NULL, 64 * 1024, fd_main, NULL, 0, NULL);
+        HANDLE h = place_thread(fd_main, NULL);
         if (h) { CloseHandle(h); fd_owner = GetCurrentProcessId(); }
     }
     WakeConditionVariable(&fd_cv);
@@ -636,7 +636,7 @@ static void timer_arm(knote *k) {        // lock held
         if (!k->deadline) k->deadline = 1;
     }
     if (!timer_thread) {
-        HANDLE h = CreateThread(NULL, 64 * 1024, timer_main, NULL, 0, NULL);
+        HANDLE h = place_thread(timer_main, NULL);
         if (h) { CloseHandle(h); timer_thread = 1; }
     }
     WakeConditionVariable(&timer_cv);
@@ -730,7 +730,7 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
         k->wl = wl;
         k->next = knotes; knotes = k;
         if (c->filter == EVFILT_PROC) {
-            HANDLE h = CreateThread(NULL, 64 * 1024, proc_watch, k, 0, NULL);
+            HANDLE h = place_thread(proc_watch, k);
             if (h) { k->pw_thread = h; k->watching = 1; }   // the watcher closes it
         }
         if (c->filter == EVFILT_MACHPORT) k->pn_id = (uint64_t)InterlockedIncrement(&pn_seq);   // armed below
