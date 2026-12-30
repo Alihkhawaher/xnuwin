@@ -516,6 +516,28 @@ static port *io_iter_port(ionode **list, int n) {
     return p;
 }
 
+// ---- interest: who asked to be told about a registry entry (IOServiceAddInterestNotification) ----
+typedef struct io_interest { ionode *n; port *p; uint64_t ref[8]; struct io_interest *next; } io_interest;
+static io_interest *io_interests;
+static void io_tell(ionode *n, uint32_t message) {   // lock held: IOService::messageClients(message, true)
+    for (io_interest *w = io_interests; w; w = w->next) {
+        if (w->n != n || w->p->dead) continue;
+        kmsg *m = calloc(1, sizeof *m);                 // header, body, the service's port; OSNotificationHeader64; IOServiceInterestContent64
+        m->size = 124; m->data = calloc(1, 124);
+        mach_msg_header_t *h = (void *)m->data;
+        h->msgh_bits = MACH_MSGH_BITS_COMPLEX; h->msgh_size = 124; h->msgh_id = 53;    // kOSNotificationMessageID
+        *(uint32_t *)(m->data + 24) = 1;
+        m->data[28 + 10] = PORT_SEND; m->data[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+        uint32_t v[2] = { 12, 160 }; memcpy(m->data + 40, v, 8);                        // the content's size, kIOServiceMessageNotificationType
+        memcpy(m->data + 48, w->ref, 64);
+        uint32_t c[2] = { message, 1 }; memcpy(m->data + 112, c, 8);
+        m->rights = calloc(1, sizeof *m->rights);
+        m->rights[0] = (right){ io_port(n), PORT_SEND }; m->nrights = 1;
+        m->local_type = PORT_SEND;
+        enqueue(w->p, m);
+    }
+}
+
 // ---- matching --------------------------------------------------------------------------------
 static int io_match(ionode *n, const ioval *m);
 static int io_strmatch(const ioval *want, const char *have) {      // a string, or an array of strings
@@ -729,6 +751,7 @@ typedef struct {                       // one io_connect_method call
     uint64_t sout[16]; uint32_t nsout, maxsout;
     uint8_t iout[4096]; uint32_t niout, maxiout;
     port *wake;                        // io_connect_async_method: where a later completion goes
+    int noeffect;                      // this method does nothing here, whatever its input: the caller may answer it itself from now on
 } iocall;
 
 // IOHIDSystem's shared memory (IOHIDShared.h, laid out by clang from Apple's headers for x86_64):
@@ -831,7 +854,7 @@ static int xh_nconns;
 // whole ring on each, so one is enough)
 static void CALLBACK xh_input(void *ctx, BOOLEAN timed_out) {
     (void)ctx; (void)timed_out;
-    AcquireSRWLockExclusive(&L);
+    l_lock();
     for (int i = 0; i < xh_nconns; i++) {
         port *p = xh_conns[i]->notify;
         if (!p || p->dead || p->head) continue;
@@ -842,7 +865,7 @@ static void CALLBACK xh_input(void *ctx, BOOLEAN timed_out) {
         m->local_type = PORT_SEND;
         enqueue(p, m);
     }
-    ReleaseSRWLockExclusive(&L);
+    l_unlock();
 }
 static void xh_notification_port(ioconn *cn) {   // lock held
     static HANDLE wait;
@@ -950,6 +973,7 @@ static kmsg *io_connect_server(port *kp, kmsg *m, int id) {
         io_put_u32(r, c.niout); io_put(r, c.iout, c.niout);
         io_put_u32(r, c.nsout); io_put(r, c.sout, c.nsout * 8);
         io_put_u64(r, 0);                                            // ool_output_size
+        if (c.noeffect && !kr) r->data[24 + 7] = XW_NDR_NOEFFECT;    // (the NDR record's last byte, reserved)
         return r;
     }
     if (id == 2866) {                                                // io_connect_async_method
@@ -1117,9 +1141,19 @@ static kmsg *iokit_server(task *t, port *kp, kmsg *m) {
         }
         return io_reply(id, kIOReturnNotFound);
     }
-    case 2869:                                                       // io_service_add_interest_notification_64:
-        // registered; the registry does not change, so nothing is ever sent (an empty iterator stands for it)
+    case 2869: {                                                     // io_service_add_interest_notification_64
+        // complex: the wake port's descriptor, NDR, type (c_string), reference[]; sent by io_tell
+        mcur ic = { m->data, 24 + 4 + 12 * (m->data && m->size >= 28 ? *(const uint32_t *)(m->data + 24) : 0) + 8, m->size, 0 };
+        uint32_t nr = 0;
+        mc_cstr(&ic, name, sizeof name);
+        const uint8_t *ref = mc_array(&ic, 8, &nr);
+        if (!ic.bad && m->nrights && m->rights[0].p && !strcmp(name, "IOGeneralInterest")) {
+            io_interest *w = calloc(1, sizeof *w);
+            w->n = n; w->p = m->rights[0].p; w->next = io_interests; io_interests = w;
+            memcpy(w->ref, ref, (nr < 8 ? nr : 8) * 8);
+        }
         return reply_port(id, (right){ io_iter_port(NULL, 0), PORT_SEND });
+    }
     case 2862: {                                                     // io_service_open_extended
         // complex: owningTask's and properties' descriptors, then NDR, connect_type, ndr, propertiesCnt
         uint32_t nd = m->size >= 28 ? *(const uint32_t *)(m->data + 24) : 0;
@@ -1131,6 +1165,7 @@ static kmsg *iokit_server(task *t, port *kp, kmsg *m) {
         return io_reply_port_result(id, conn, kr);
     }
     }
+    if (n == fb_node) LOG("iokit: routine %d on %s (%s) not supported yet\n", id, n->name, n->cls);
     VLOG("iokit: routine %d on %s (%s) not supported yet\n", id, n->name, n->cls);
     return io_reply(id, MIG_BAD_ID);
 }

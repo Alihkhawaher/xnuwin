@@ -67,8 +67,12 @@ static uint64_t cpu_caps(unsigned ncpu) {
 
 static uint64_t tsc_hz;
 
+// Measured once (30 ms): the programs this one starts get it in XNUWIN_TSC_HZ, so they start sooner and all count alike.
 static void calibrate_tsc(void) {
     LARGE_INTEGER f, q0, q1;
+    char v[32];
+    DWORD n = GetEnvironmentVariableA("XNUWIN_TSC_HZ", v, sizeof v);
+    if (n && n < sizeof v && (tsc_hz = strtoull(v, NULL, 10)) > 100000000ull) return;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&q0);
     uint64_t t0 = __rdtsc();
@@ -76,6 +80,8 @@ static void calibrate_tsc(void) {
     QueryPerformanceCounter(&q1);
     uint64_t t1 = __rdtsc();
     tsc_hz = (uint64_t)((double)(t1 - t0) * (double)f.QuadPart / (double)(q1.QuadPart - q0.QuadPart));
+    snprintf(v, sizeof v, "%llu", (unsigned long long)tsc_hz);
+    SetEnvironmentVariableA("XNUWIN_TSC_HZ", v);
 }
 
 uint64_t commpage_tsc_hz(void) { return tsc_hz; }
@@ -86,6 +92,14 @@ static uint32_t nt_scale;
 uint64_t commpage_mach_time(void) {
     return (uint64_t)(((unsigned __int128)(__rdtsc() - nt_tsc_base) * nt_scale) >> 32) + nt_ns_base;
 }
+// The window server is told of 4 at most (XNUWIN_WS_NCPU): drawing without a GPU, it wakes a thread for each processor for
+// every small piece, and with 36 the waking took longer than the drawing (a 30 a second video in a window: 19; 8: 27; 4: 30).
+unsigned mac_ncpu(void) {
+    static unsigned n;
+    if (!n) { SYSTEM_INFO si; GetSystemInfo(&si); extern int is_window_server(void); int ws = is_window_server(); const char *e = ws ? getenv("XNUWIN_WS_NCPU") : NULL; if (!e) e = getenv("XNUWIN_NCPU");
+        unsigned most = e ? (unsigned)atoi(e) : ws ? 4 : 0; n = most && most < si.dwNumberOfProcessors ? most : si.dwNumberOfProcessors; }
+    return n;
+}
 
 void commpage_init(void) {
     uint8_t *p = VirtualAlloc(COMMPAGE, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -95,7 +109,7 @@ void commpage_init(void) {
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
     GlobalMemoryStatusEx(&ms);
-    unsigned ncpu = si.dwNumberOfProcessors;
+    unsigned ncpu = mac_ncpu();
     uint64_t caps = cpu_caps(ncpu);
 
     memcpy(p + 0x000, "commpage 64-bit", 16);              // _COMM_PAGE_SIGNATURE
@@ -106,7 +120,10 @@ void commpage_init(void) {
     *(uint16_t *)(p + 0x026) = 64;                          // _COMM_PAGE_CACHE_LINESIZE
     p[0x034] = p[0x035] = p[0x036] = p[0x022];              // active / physical / logical CPUs
     p[0x037] = 1;                                           // _COMM_PAGE_CPU_CLUSTERS
-    *(uint64_t *)(p + 0x038) = ms.ullTotalPhys;             // _COMM_PAGE_MEMORY_SIZE
+    // _COMM_PAGE_MEMORY_SIZE, and not more than just under 32 GB (hw.memsize says the true size): from 32 GB on Apple's malloc
+    // makes each program a "medium" zone, whose first region is 128 MB. macOS counts its pages as they are touched, Windows
+    // all at once: 150 programs, 19 GB
+    *(uint64_t *)(p + 0x038) = ms.ullTotalPhys < (32ull << 30) - 4096 ? ms.ullTotalPhys : (32ull << 30) - 4096;
     *(uint32_t *)(p + 0x044) = 0;                           // _COMM_PAGE_KDEBUG_ENABLE: off
     p[0x04D] = 12;                                          // _COMM_PAGE_KERNEL_PAGE_SHIFT
     p[0x04E] = 12;                                          // _COMM_PAGE_USER_PAGE_SHIFT_64

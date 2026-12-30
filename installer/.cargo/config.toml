@@ -1,0 +1,3 @@
+# Mac.exe must open on a fresh Windows: the C runtime goes inside it
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,5 +1,10 @@
 # xnuwin
 
+> **This is a fork of [xnuwin](https://github.com/xnuwin/xnuwin) with many changes, not an official release.** The idea and the
+> project are its author's; the changes are offered there as [pull requests](https://github.com/xnuwin/xnuwin/pulls?q=is%3Apr+author%3Aalihkhawaher).
+> New here: the whole desktop in one window, with sound and OpenGL on the PC's graphics card. Start with
+> **[docs/desktop.md](docs/desktop.md)**; downloads are under [Releases](https://github.com/alihkhawaher/xnuwin/releases).
+
 Run unmodified x86_64 macOS programs on Windows, natively, with no virtual machine. xnuwin does for each macOS
 process what Apple's XNU kernel would do (its system calls, Mach IPC, memory, signals) and leaves everything else to
 Apple's own code: dyld, libSystem, the frameworks, launchd, WindowServer. Each macOS window can be its own Windows
