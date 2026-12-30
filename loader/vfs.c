@@ -163,7 +163,10 @@ typedef struct {
 //   - creating, or opening to write, makes the missing parent folders on NTFS; an archive file
 //     opened to write without O_TRUNC is copied up first
 //   - removing what only the archive has: EPERM (no whiteouts yet), as macOS's sealed volume does
+int bsd_known_missing(const char *p);                      // bsd.c: remembered for a second
+void bsd_folders_made(void);
 static DWORD ntfs_attr(const char *mac) {
+    if (bsd_known_missing(mac)) return INVALID_FILE_ATTRIBUTES;      // most of macOS's own files: only in the archive
     char wp[LD_PATH];
     WCHAR w[LD_PATH + 8];
     bsd_win_path(mac, wp, sizeof wp);
@@ -185,6 +188,7 @@ static int ntfs_mkdirs(const char *mac, int self) {     // the folders above mac
         CreateDirectoryW(w, NULL);
         p[i] = c;
     }
+    bsd_folders_made();
     return 0;
 }
 const uint8_t *vfs_slurp(const char *mac, uint64_t *size);
@@ -251,6 +255,7 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     DWORD at = ntfs_attr(path);
     if (at != INVALID_FILE_ATTRIBUTES && !(follow && (at & FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
     if (at == INVALID_FILE_ATTRIBUTES) {
+        if (bsd_known_missing(path)) return 0;
         const char *slash = strrchr(path, '/');
         if (!slash || slash == path) return 0;
         snprintf(pre, sizeof pre, "%.*s", (int)(slash - path), path);
@@ -538,7 +543,7 @@ static int dir_load(vnode *vn, const char *mac) {
     MultiByteToWideChar(CP_UTF8, 0, wp, -1, w + 4, LD_PATH);
     wcscat(w, L"\\*");
     WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(w, &fd);
+    HANDLE f = bsd_known_missing(mac) ? INVALID_HANDLE_VALUE : FindFirstFileW(w, &fd);
     if (f == INVALID_HANDLE_VALUE) return 0;
     uint32_t base = vn->dirlen;
     do {

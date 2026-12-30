@@ -287,24 +287,26 @@ static int mid_links_on = -1;
 // forgotten when this process makes a folder, a link or a rename (another process's new link is seen within a second).
 #define NOLINK_N 512
 #define NOLINK_MS 1000
-static struct { uint64_t h; uint32_t len; ULONGLONG at; } nolink[NOLINK_N];
+static struct { uint64_t h; uint32_t len, plain; ULONGLONG at; } nolink[NOLINK_N];   // plain: no Windows link above it either
 static SRWLOCK nolink_lk = SRWLOCK_INIT;
 static uint64_t nolink_hash(const char *p, size_t len) {
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)p[i]) * 1099511628211ull;
     return h;
 }
-static int nolink_has(const char *p, size_t len) {
+static int nolink_has(const char *p, size_t len, int plain) {
     uint64_t h = nolink_hash(p, len);
     AcquireSRWLockShared(&nolink_lk);
-    int hit = nolink[h % NOLINK_N].h == h && nolink[h % NOLINK_N].len == len && GetTickCount64() - nolink[h % NOLINK_N].at < NOLINK_MS;
+    int hit = nolink[h % NOLINK_N].h == h && nolink[h % NOLINK_N].len == len && GetTickCount64() - nolink[h % NOLINK_N].at < NOLINK_MS &&
+              (!plain || nolink[h % NOLINK_N].plain);
     ReleaseSRWLockShared(&nolink_lk);
     return hit;
 }
-static void nolink_add(const char *p, size_t len) {
+static void nolink_add(const char *p, size_t len, int plain) {
     uint64_t h = nolink_hash(p, len);
     AcquireSRWLockExclusive(&nolink_lk);
     nolink[h % NOLINK_N].h = h; nolink[h % NOLINK_N].len = (uint32_t)len; nolink[h % NOLINK_N].at = GetTickCount64();
+    nolink[h % NOLINK_N].plain = (uint32_t)plain;
     ReleaseSRWLockExclusive(&nolink_lk);
 }
 static void nolink_forget(void) {
@@ -314,9 +316,17 @@ static void nolink_forget(void) {
 }
 static int nolink_under(const char *p, size_t upto) {     // some folder of p[0..upto) is a known missing one
     for (size_t i = 1; i <= upto; i++)
-        if ((p[i] == '/' || i == upto) && nolink_has(p, i)) return 1;
+        if ((p[i] == '/' || i == upto) && nolink_has(p, i, 0)) return 1;
     return 0;
 }
+// vfs.c: nothing can be at this path on NTFS: a folder above it is known missing, with no link of either kind on the way
+int bsd_known_missing(const char *p) {
+    const char *last = strrchr(p, '/');
+    for (size_t i = 1; last && i <= (size_t)(last - p); i++)
+        if (p[i] == '/' && nolink_has(p, i, 1)) return 1;
+    return 0;
+}
+void bsd_folders_made(void) { nolink_forget(); }
 static DWORD win_attr(const char *wp) { WCHAR *w = long_path(wp); DWORD a = GetFileAttributesW(w); free(w); return a; }
 static void win_of(const char *mac, size_t len, char *out, size_t n) {    // <root>\<mac[0..len)>, backslashes
     snprintf(out, n, "%s%.*s", root, (int)len, mac);
@@ -366,13 +376,14 @@ static const char *mid_links(const char *p, char *out, size_t n) {
         if (nolink_under(cur, (size_t)(last - cur))) break;   // a folder on the way is known missing, with no link
         win_of(cur, (size_t)(last - cur), wp, LD_PATH);
         if (win_attr(wp) != INVALID_FILE_ATTRIBUTES) break;   // its folder is there: nothing to follow
-        int followed = 0;
+        int followed = 0, plain = 1;
         for (const char *s = strchr(cur + 1, '/'); s && s <= last; s = strchr(s + 1, '/')) {
             win_of(cur, (size_t)(s - cur), wp, LD_PATH);
-            if (win_attr(wp) != INVALID_FILE_ATTRIBUTES) continue;
+            DWORD at = win_attr(wp);
+            if (at != INVALID_FILE_ATTRIBUTES) { if (at & FILE_ATTRIBUTE_REPARSE_POINT) plain = 0; continue; }
             strcat(wp, ".xnuwin-link");
             if (sidecar_read(wp, t, sizeof t)) {           // the first missing one is no link: simply missing
-                nolink_add(cur, (size_t)(s - cur));
+                nolink_add(cur, (size_t)(s - cur), plain);
                 break;
             }
             char next[LD_PATH];
