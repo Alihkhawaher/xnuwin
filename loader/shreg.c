@@ -277,6 +277,7 @@ static void unmap_all(void) {
 // ---- injection sites in the cache's code -----------------------------------------------------
 // The chunks of code views that hold sites, with their sites. Sites come per cache file,
 // from the cache's index (or a scan of its ~3000 images the first time).
+int inject_wants(uint32_t kind);       // inject.c
 static inject_site *fsites[16];
 static int fcounts[16];
 static int sites_ready;
@@ -329,7 +330,7 @@ static int chunks_of(int vi, uint64_t *out, int max) {
     if (f >= 16) return 0;
     for (int k = 0; k < fcounts[f]; k++) {
         const inject_site *s = &fsites[f][k];
-        if (s->off < v->fileoff || s->off + s->len > v->fileoff + v->size) continue;
+        if (s->off < v->fileoff || s->off + s->len > v->fileoff + v->size || !inject_wants(s->kind)) continue;
         uint64_t a = v->addr + (s->off - v->fileoff);
         for (uint64_t c = a & ~(GRAN - 1); c <= ((a + s->len - 1) & ~(GRAN - 1)); c += GRAN) {
             int dup = 0;
