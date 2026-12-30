@@ -15,12 +15,15 @@
 //   +0x00 u64 width, +0x08 u64 height   +0x18 u64 offset of its pixels from the mapping's start   +0x20 u64 bytes per row
 //   +0x28 u64 size   +0x30 u16 bytes per element, +0x32 u8, +0x33 u8 element width, height   +0x34 u8 component count
 //   +0x35 u8 address format   +0x38 +0x3c +0x40 +0x44 +0x48 u8[4] the components' bit depths, bit offsets, names, types, ranges
+//   +0x88 +0x8c +0x90 +0x94 u32 extended pixels: how many more there are right, below, left and above (Apple's HEVC decoder writes
+//   whole blocks of 8: without the rows below, a HEIC picture 190 high was "needs to be at least 304x192", and black)
 #define IOS_REPLY_SIZE 0xC68
 
 #define IOS_PLANES 4
 typedef struct iosplane {
     uint64_t width, height, offset, bpr, size, bpe, ew, eh;
     uint8_t ncomp, comp[5][4];         // the components' bit depths, bit offsets, names, types, ranges
+    uint32_t extra[4];                 // extended pixels: right, bottom, left, top
 } iosplane;
 typedef struct iosuse {                // what one task holds of a surface
     task *t;
@@ -169,6 +172,9 @@ static uint64_t ios_planes(iosurf *s, ioval *props) {
         p->size = ios_num(d, "IOSurfacePlaneSize", need);
         if (p->size < need) p->size = need;
         if (p->offset + p->size > end) end = p->offset + p->size;
+        static const char *extra[4] = { "IOSurfacePlaneExtendedPixelsOnRight", "IOSurfacePlaneExtendedPixelsOnBottom",
+                                        "IOSurfacePlaneExtendedPixelsOnLeft", "IOSurfacePlaneExtendedPixelsOnTop" };
+        for (int k = 0; k < 4; k++) p->extra[k] = (uint32_t)ios_num(d, extra[k], 0);
         for (int k = 0; k < 5; k++) {
             ioval *c = d && d->t == IV_DICT ? iv_get(d, comps[k]) : NULL;
             if (!c || c->t != IV_ARRAY) continue;
@@ -284,6 +290,7 @@ static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
         uint16_t b2 = (uint16_t)q->bpe; memcpy(o + 0x30, &b2, 2);
         o[0x32] = (uint8_t)q->ew; o[0x33] = (uint8_t)q->eh; o[0x34] = q->ncomp;
         for (int k = 0; k < 5; k++) memcpy(o + 0x38 + 4 * k, q->comp[k], 4);
+        memcpy(o + 0x88, q->extra, 16);
     }
     memcpy(r + 0x58, &np, 4);
     c->niout = n;
