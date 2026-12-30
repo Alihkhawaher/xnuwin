@@ -62,6 +62,7 @@ void vfs_init(void) {
     if (!k || k >= sizeof vcwd) vcwd[0] = 0;
 }
 
+void vfs_set_cwd(const char *p);
 static void set_vcwd(const char *p) {
     snprintf(vcwd, sizeof vcwd, "%s", p ? p : "");
     SetEnvironmentVariableA("XNUWIN_VCWD", p);             // children start there too
@@ -143,6 +144,7 @@ int vfs_fsgetpath(uint32_t dev, uint64_t ino, char *out, size_t n) {
     free(p);
     return w < 0 || (size_t)w >= n ? 63 : 0;              // ENAMETOOLONG
 }
+void vfs_set_cwd(const char *p) { set_vcwd(p); }           // bsd.c: a folder too deep for Windows to be in
 static int active(void) { return (mt && mt->count) || vcwd[0]; }
 
 // ---- lookups ------------------------------------------------------------------------------------
@@ -685,7 +687,7 @@ static int do_mount(const char *type, const char *dir, int64_t flags, const void
     if (!a) return D_ENOENT;
     normalize(a, point, sizeof point);
     bsd_win_path(point, wp, sizeof wp);
-    DWORD at = GetFileAttributesA(wp);
+    extern DWORD win_attr(const char *); DWORD at = win_attr(wp);
     if (at == INVALID_FILE_ATTRIBUTES) return D_ENOENT;
     if (!(at & FILE_ATTRIBUTE_DIRECTORY)) return D_ENOTDIR;
     // MNT_UPDATE (0x10000) of what is mounted already, such as launchd's `mount -uw /` at boot: / is

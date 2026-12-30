@@ -40,6 +40,16 @@ static WCHAR *long_path(const char *path) {
     return full;
 }
 
+// GetFullPathNameA for paths of any length (Windows' own gives up at 260 characters, also when "a\\..\\b" is short)
+static DWORD full_name(const char *path, char *out, DWORD n) {
+    WCHAR *w = long_path(path);
+    int unc = !wcsncmp(w, L"\\\\?\\UNC", 7);
+    if (unc) w[6] = L'\\';                                // \\?\UNC\server -> \\server
+    int k = WideCharToMultiByte(CP_UTF8, 0, w + (unc ? 6 : 4), -1, out, (int)n, NULL, NULL);
+    free(w);
+    return k > 0 ? (DWORD)k - 1 : 0;
+}
+
 static HANDLE ld_open_file(const char *path) {
     WCHAR *w = long_path(path);
     HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -318,7 +328,7 @@ static int nolink_under(const char *p, size_t upto) {     // some folder of p[0.
         if ((p[i] == '/' || i == upto) && nolink_has(p, i)) return 1;
     return 0;
 }
-static DWORD win_attr(const char *wp) { WCHAR *w = long_path(wp); DWORD a = GetFileAttributesW(w); free(w); return a; }
+DWORD win_attr(const char *wp) { WCHAR *w = long_path(wp); DWORD a = GetFileAttributesW(w); free(w); return a; }
 static void win_of(const char *mac, size_t len, char *out, size_t n) {    // <root>\<mac[0..len)>, backslashes
     snprintf(out, n, "%s%.*s", root, (int)len, mac);
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
@@ -420,6 +430,8 @@ static void dev_folder(void) {
 }
 static void win_path(const char *p, char *out, size_t n) {
     char m[LD_PATH];
+    char ab[LD_PATH];                                      // in a folder Windows isn't in (enter_folder): from there
+    if (p[0] && p[0] != '/' && p[0] != '\\' && p[1] != ':' && vfs_cwd()) p = mac_abs(p, ab, sizeof ab);
     if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
@@ -613,6 +625,30 @@ static WCHAR *wide(const char *s) {
 }
 
 // long-path aware: \\?\ + full path
+static WCHAR *wide_long(const char *wp);
+static int errno_from_win(DWORD e);
+// chdir, fchdir: 0 or errno. Windows can't be in a folder whose path is longer than 258 characters, and measures it before
+// taking ".." out: find and ls -R stopped there ("File name too long") and left out all that came after. In such a folder
+// Windows stays at the root, and the macOS path is kept as for a folder in a mount (vfs.c): every relative path starts there.
+static int enter_folder(const char *wp) {
+    if (SetCurrentDirectoryA(wp)) return 0;
+    int e = errno_from_win(GetLastError());
+    char full[LD_PATH];
+    DWORD n = full_name(wp, full, sizeof full);
+    size_t rl = strlen(root);
+    if (!n || n >= sizeof full) return e;
+    if (SetCurrentDirectoryA(full)) return 0;
+    WCHAR *w = wide_long(full);
+    DWORD a = GetFileAttributesW(w);
+    free(w);
+    if (a == INVALID_FILE_ATTRIBUTES) return D_ENOENT;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return D_ENOTDIR;
+    if (_strnicmp(full, root, rl) || full[rl] != '\\' || !SetCurrentDirectoryA(root)) return e;
+    for (char *c = full + rl; *c; c++) if (*c == '\\') *c = '/';
+    extern void vfs_set_cwd(const char *);
+    vfs_set_cwd(full + rl);
+    return 0;
+}
 static WCHAR *wide_long(const char *wp) {
     WCHAR *w = wide(wp);
     DWORD m = GetFullPathNameW(w, 0, NULL, NULL);
@@ -1164,7 +1200,7 @@ static int stat_path_nofollow(const char *mac, d_stat64 *st) {
     // by the full path, as an open file's (do_open): a relative one doesn't say it is under the root, and the file had
     // another device by its path than by its fd. copyfile compares them after its open (cp -Rp: "Bad file descriptor").
     char full[LD_PATH];
-    DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
+    DWORD fn = full_name(wp, full, sizeof full);
     fill_stat(st, &fi, fn && fn < sizeof full ? full : wp, FD_FILE);
     if (sock) st->st_mode = (uint16_t)(0140000 | 0755);            // S_IFSOCK
     return 0;
@@ -1377,7 +1413,7 @@ static int64_t do_open(const char *mac, int flags, int64_t mode, int *err) {
     // the full path: a relative one (open(".") with the current folder outside the root) would mean another folder
     // after the next chdir, and fchdir back to it went nowhere (rm -rf then couldn't remove the folder it was in)
     char full[LD_PATH];
-    DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
+    DWORD fn = full_name(wp, full, sizeof full);
     e->path = _strdup(fn && fn < sizeof full ? full : wp);
     if (made) {
         new_mode(e->path, mode, 0);
@@ -1511,7 +1547,7 @@ static char *moved_path(const char *p, const char *from, const char *to, char se
 }
 static void fds_renamed(const char *w1, const char *w2, const char *m1, const char *m2) {
     char a[LD_PATH], b[LD_PATH], *s;
-    DWORD x = GetFullPathNameA(w1, sizeof a, a, NULL), y = GetFullPathNameA(w2, sizeof b, b, NULL);
+    DWORD x = full_name(w1, a, sizeof a), y = full_name(w2, b, sizeof b);
     if (!x || x >= sizeof a || !y || y >= sizeof b) return;
     AcquireSRWLockExclusive(&fd_lock);
     for (int i = 0; i < MAX_FDS; i++) {
@@ -3604,7 +3640,7 @@ static int folder_at(const char *p, char mac[LD_PATH], char win[LD_PATH], int *v
     *vc = r;
     if (r) { win_path("/", win, LD_PATH); return 0; }
     win_path(follow_links(mac, fl, sizeof fl), win, LD_PATH);
-    DWORD at = GetFileAttributesA(win);
+    DWORD at = win_attr(win);
     if (at == INVALID_FILE_ATTRIBUTES) return errno_from_win(GetLastError());
     return at & FILE_ATTRIBUTE_DIRECTORY ? 0 : D_ENOTDIR;
 }
@@ -4254,7 +4290,7 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         char wp[LD_PATH];
         char fl[LD_PATH];
         win_path(follow_links((const char *)a1, fl, sizeof fl), wp, sizeof wp);
-        if (!SetCurrentDirectoryA(wp)) *err = errno_from_win(GetLastError());
+        *err = enter_folder(wp);
         return 1;
     }
     case 461: {                                            // getattrlistbulk(dirfd, alist, buf, size, options)
@@ -4509,7 +4545,7 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
     case 13: {                                             // fchdir(fd): fts (ls -R, find) walks with it
         fdent *e = fd_get(a1);
         if (!e || !e->path) { *err = D_EBADF; return 1; }
-        if (!SetCurrentDirectoryA(e->path)) *err = errno_from_win(GetLastError());
+        *err = enter_folder(e->path);
         return 1;
     }
     case 336: {                                            // proc_info(callnum, pid, flavor, arg, buf, size)
@@ -5113,7 +5149,7 @@ static void fd_set_path(fdent *e) {
     if ((e->kind != FD_FILE && e->kind != FD_DIR) || !e->mac_path || e->path) return;
     char wp[LD_PATH], full[LD_PATH];
     win_path(e->mac_path, wp, sizeof wp);
-    DWORD fn = GetFullPathNameA(wp, sizeof full, full, NULL);
+    DWORD fn = full_name(wp, full, sizeof full);
     e->path = _strdup(fn && fn < sizeof full ? full : wp);
 }
 
