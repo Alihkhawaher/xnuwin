@@ -111,9 +111,11 @@ static int map_macho(const char *winpath, const char *name, uint32_t want_type, 
 
 // Does the program get OpenGL on the PC's GPU (gl/: XnuwinGL.dylib, there if it is installed)? When it names OpenGL or
 // GLUT among its libraries, or is an app that isn't Apple's (a game's SDL opens OpenGL later).
+// XNUWIN_GL=0 in Windows' environment: no program does.
 #define XNUWIN_GL "/Library/Xnuwin/XnuwinGL.dylib"
 static int wants_gl(const uint8_t *mh, const char *root, const char *exe_mac) {
-    char p[MAX_PATH + 64];
+    char p[MAX_PATH + 64], v[8];
+    if (GetEnvironmentVariableA("XNUWIN_GL", v, sizeof v) && *v == '0') return 0;
     snprintf(p, sizeof p, "%s\\Library\\Xnuwin\\XnuwinGL.dylib", root);
     if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return 0;
     if (strstr(exe_mac, ".app/Contents/MacOS/") && strncmp(exe_mac, "/System/", 8)) return 1;
