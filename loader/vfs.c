@@ -275,6 +275,45 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     return 0;
 }
 
+// The server's answers to lookups, kept: what is in a mount never changes (all are read-only), so one is good until the
+// table of mounts does. LaunchServices asks for the same few paths tens of thousands of times while it lists the apps.
+#define SEEN_N 1024
+typedef struct { uint64_t h; int32_t mid, gen, follow, ret; xw_vstat st; char *to; char rel[]; } seen_t;      // to: where a symlink leads
+static seen_t *seen[SEEN_N];
+static SRWLOCK seen_lk = SRWLOCK_INIT;
+static int64_t lookup(int mid, const char *rel, int follow, xw_vstat *st, char *to, size_t n) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)mid << 1 ^ (uint64_t)(follow != 0);
+    size_t len = strlen(rel);
+    for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)rel[i]) * 1099511628211ull;
+    int32_t gen = mt->gen;
+    AcquireSRWLockShared(&seen_lk);
+    seen_t *e = seen[h % SEEN_N];
+    if (e && e->h == h && e->mid == mid && e->gen == gen && e->follow == (follow != 0) && !strcmp(e->rel, rel)) {
+        int64_t ret = e->ret;
+        *st = e->st;
+        if (e->to) snprintf(to, n, "%s", e->to);
+        ReleaseSRWLockShared(&seen_lk);
+        return ret;
+    }
+    ReleaseSRWLockShared(&seen_lk);
+    uint64_t args[2] = { (uint64_t)mid, (uint64_t)(follow != 0) }, o[4];
+    uint8_t *out = NULL; uint32_t outlen = 0;
+    int64_t ret = server_call(blk(), OP_VFS_LOOKUP, args, 2, rel, (uint32_t)len + 1, o, &out, &outlen);
+    if (ret == XW_REDIRECT) { if (outlen) snprintf(to, n, "%.*s", (int)outlen, (const char *)out); else ret = D_ENOENT; }
+    if (!ret && outlen >= sizeof *st) memcpy(st, out, sizeof *st);
+    free(out);
+    if (!(gen & 1) && gen == mt->gen && (!ret || ret == D_ENOENT || ret == XW_REDIRECT) && (e = malloc(sizeof *e + len + 1))) {
+        e->h = h; e->mid = mid; e->gen = gen; e->follow = follow != 0; e->ret = (int32_t)ret; e->st = *st;
+        e->to = ret == XW_REDIRECT ? _strdup(to) : NULL;
+        memcpy(e->rel, rel, len + 1);
+        AcquireSRWLockExclusive(&seen_lk);
+        seen_t *old = seen[h % SEEN_N]; seen[h % SEEN_N] = e;
+        ReleaseSRWLockExclusive(&seen_lk);
+        if (old) { free(old->to); free(old); }
+    }
+    return ret;
+}
+
 static uint32_t sys_dev(void);
 static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     char tmp[LD_PATH], cur[LD_PATH];
@@ -310,18 +349,9 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
                 return 0;
             }
         }
-        uint64_t args[2] = { (uint64_t)r->mid, (uint64_t)(follow != 0) }, o[4];
-        uint8_t *out = NULL; uint32_t outlen = 0;
-        int64_t ret = server_call(blk(), OP_VFS_LOOKUP, args, 2, rel, (uint32_t)strlen(rel) + 1, o, &out, &outlen);
-        if (ret == XW_REDIRECT && outlen) {
-            snprintf(cur, sizeof cur, "%.*s", (int)outlen, (const char *)out);
-            free(out);
-            r->redirected = 1;
-            continue;
-        }
-        if (!ret && outlen >= sizeof r->st) memcpy(&r->st, out, sizeof r->st);
+        int64_t ret = lookup(r->mid, rel, follow, &r->st, cur, sizeof cur);
+        if (ret == XW_REDIRECT) { r->redirected = 1; continue; }
         r->err = (int)ret;
-        free(out);
         if (r->root && r->err == D_ENOENT && ntfs_attr(r->path) != INVALID_FILE_ATTRIBUTES) {   // a folder only on NTFS
             r->mid = 0; r->root = 0;
             return 0;
