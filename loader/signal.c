@@ -354,7 +354,7 @@ static void box_names(int32_t pid, char *m, char *e, size_t n) {
     snprintf(e, n, "Local\\xnuwin-sigev-%ld", (long)pid);
 }
 
-// The event Local\\xnuwin-dump-<windows pid>, set from outside (tools: dump.ps1): what every thread is doing right now,
+// The event Local\\xnuwin-dump-<windows pid>, set from outside (tools/dev/dump.ps1): what every thread is doing right now,
 // with its macOS callers, appended to logs\\dump-<windows pid>.log beside xnuwin.exe. For a program that hangs as it runs.
 static char wbuf[64 * 1024];
 static int wlen;
@@ -364,6 +364,7 @@ static void dump_now(void) {
     char fn[MAX_PATH + 64];
     size_t n = (size_t)snprintf(fn, MAX_PATH, "%s", xnuwin_exe());
     while (n && fn[n - 1] != '\\') n--;
+    snprintf(fn + n, sizeof fn - n, "logs"); CreateDirectoryA(fn, NULL);
     snprintf(fn + n, sizeof fn - n, "logs\\dump-%lu.log", (unsigned long)GetCurrentProcessId());
     HANDLE f = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
