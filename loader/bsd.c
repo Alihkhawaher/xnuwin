@@ -1688,6 +1688,7 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
 #define FSOPT_PACK_INVAL_ATTRS 0x8u
 #define FSOPT_ATTR_CMN_EXTENDED 0x20u
 #define A_CMNEXT_LINKID 0x10u          // the object's link id: its file id here (no hard links of directories)
+#define A_CMNEXT_NOFIRMLINKPATH 0x20u  // getattrlist only: the full path without firmlinks (no_firmlink)
 #define A_CMNEXT_REALDEVID 0x40u
 #define A_CMNEXT_CLONEID 0x100u        // the clone family: none, so the file's own id
 #define A_CMNEXT_EXT_FLAGS 0x200u
@@ -1800,7 +1801,7 @@ static uint64_t parent_ino(const char *macpath) {
 // fullpath: the object's full path when the caller has one (getattrlist), else NULL; opts: FSOPT_*
 static int attrs_supported_opts(const uint32_t *al, const char *fullpath, uint64_t opts) {
     uint32_t cmn = al[1], vol = al[2], dirb = al[3], file = al[4], fork = al[5];
-    if (fullpath) cmn &= ~A_CMN_FULLPATH;
+    if (fullpath) { cmn &= ~A_CMN_FULLPATH; fork &= ~A_CMNEXT_NOFIRMLINKPATH; }
     int ok = vol ? !(vol & ~A_VOL_KNOWN) && !(cmn & ~A_VOL_CMN_KNOWN) && !dirb && !file && !fork
                  : !(cmn & ~A_CMN_KNOWN) && !(dirb & ~A_DIR_KNOWN) && !(file & ~A_FILE_KNOWN) &&
                    (!fork || ((opts & FSOPT_ATTR_CMN_EXTENDED) && !(fork & ~A_CMNEXT_KNOWN)));
@@ -1921,15 +1922,28 @@ static uint32_t attr_vol_entry(const uint32_t *al, const d_stat64 *st, const uin
     memcpy(ent, &o, 4);
     return o;
 }
+// A path as XNU names it without firmlinks: what is on the Data volume begins with /System/Volumes/Data. FSEvents' clients
+// announce the folder they watch so, and changes are told so (fsevents.c): without it no change ever matched.
+static const char *no_firmlink(const char *path, const d_stat64 *st, char *out, size_t n) {
+    extern uint32_t vfs_group_dev(void);
+    if (!path || path[0] != '/' || (st->st_ino >> 32) == 0x0fffffff || (uint32_t)st->st_dev != vfs_group_dev() || !path[1] ||
+        !strncmp(path, "/System/Volumes/", 16) || !strcmp(path, "/dev") || !strncmp(path, "/dev/", 5)) return path;
+    snprintf(out, n, "/System/Volumes/Data%s", path);
+    return out;
+}
 static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char *fullpath, const d_stat64 *st, uint8_t *ent,
                                 uint32_t cap, uint64_t opts, int mountpoint) {
     uint32_t cmn = al[1], dirb = al[3], file = al[4], ext = (opts & FSOPT_ATTR_CMN_EXTENDED) ? al[5] : 0;
     int inval = (opts & FSOPT_PACK_INVAL_ATTRS) != 0;
     if (!fullpath) cmn &= ~A_CMN_FULLPATH;
     uint32_t nl = (uint32_t)strlen(name) + 1;             // with the NUL
-    uint32_t pl = (cmn & A_CMN_FULLPATH) ? (uint32_t)strlen(fullpath) + 1 : 0;
+    if (!fullpath) ext &= ~A_CMNEXT_NOFIRMLINKPATH;
+    uint32_t pl = (cmn & A_CMN_FULLPATH) || (ext & A_CMNEXT_NOFIRMLINKPATH) ? (uint32_t)strlen(fullpath) + 1 : 0;
+    char nfb[LD_PATH + 24];
+    const char *nofirm = pl ? no_firmlink(fullpath, st, nfb, sizeof nfb) : NULL;
+    uint32_t npl = nofirm ? (uint32_t)strlen(nofirm) + 1 : 0;
     int is_dir = (st->st_mode & 0170000) == S_IFDIR, lnk = (st->st_mode & 0170000) == S_IFLNK;
-    if (cap < 256 + nl + pl) return 0;
+    if (cap < 256 + nl + pl + npl) return 0;
     uint32_t o = 4;                                       // after the length
     uint32_t *ret = NULL;
 #define PUT4(v) do { uint32_t v_ = (uint32_t)(v); memcpy(ent + o, &v_, 4); o += 4; } while (0)
@@ -1991,6 +2005,8 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
         if (file & A_FILE_RSRCALLOCSIZE) PUT8(0);
     }
     if (ext & A_CMNEXT_LINKID) PUT8(st->st_ino);
+    uint32_t nofirm_ref = 0;
+    if (ext & A_CMNEXT_NOFIRMLINKPATH) { nofirm_ref = o; o += 8; }
     if (ext & A_CMNEXT_REALDEVID) {
         extern uint32_t vfs_root_dev(void);
         // the system volume's files, whose st_dev is the pair's, and / itself. (With the pair's for /, everything was on the
@@ -2012,6 +2028,12 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
         int32_t rel = (int32_t)(o - path_ref);
         memcpy(ent + path_ref, &rel, 4); memcpy(ent + path_ref + 4, &pl, 4);
         memcpy(ent + o, fullpath, pl); o += pl;
+    }
+    if (ext & A_CMNEXT_NOFIRMLINKPATH) {
+        o = (o + 3) & ~3u;
+        int32_t rel = (int32_t)(o - nofirm_ref);
+        memcpy(ent + nofirm_ref, &rel, 4); memcpy(ent + nofirm_ref + 4, &npl, 4);
+        memcpy(ent + o, nofirm, npl); o += npl;
     }
     o = (o + attr_align - 1) & ~(attr_align - 1);
     if (ret) {
@@ -4042,6 +4064,15 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
             if (e->mac_path[0] != '/') { *err = 2; return 1; }
             snprintf((char *)a3, 1024, "%s", e->mac_path);
             return 1;
+        case 102: {                                        // F_GETPATH_NOFIRMLINK
+            if (!e->mac_path || e->mac_path[0] != '/') { *err = e->mac_path ? 2 : D_EINVAL; return 1; }
+            d_stat64 st; char nf[LD_PATH + 24]; int64_t v = 0; int se = 0;
+            memset(&st, 0, sizeof st);
+            bsd_syscall(339, a1, (int64_t)(uintptr_t)&st, 0, 0, 0, 0, &v, &se);   // fstat64
+            if (se) { *err = se; return 1; }
+            snprintf((char *)a3, 1024, "%s", no_firmlink(e->mac_path, &st, nf, sizeof nf));
+            return 1;
+        }
         default:
             LOG("fcntl cmd %lld not supported yet\n", (long long)a2);
             *err = D_EINVAL;
@@ -4676,7 +4707,7 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         // not followed (the link's own path: its folder's real path and its name), as XNU's vn_getpath of the link
         char full[LD_PATH], ab[LD_PATH], fl2[LD_PATH];
         const char *fullpath = NULL;
-        if (al[1] & A_CMN_FULLPATH) {
+        if ((al[1] & A_CMN_FULLPATH) || ((opts & FSOPT_ATTR_CMN_EXTENDED) && (al[5] & A_CMNEXT_NOFIRMLINKPATH))) {
             extern const char *vfs_realpath(const char *, char *, size_t);
             fdent *fe = n == 228 ? fd_get(a1) : NULL;
             const char *p = n == 228 ? (fe ? fe->mac_path : NULL) : at ? at_path(a1, (const char *)a2, ab, sizeof ab) : (const char *)a1;
@@ -4716,7 +4747,7 @@ static int bsd_call(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, 
         }
         const char *path = n == 228 ? (fd_get(a1) && fd_get(a1)->mac_path ? fd_get(a1)->mac_path : "") : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
         const char *name = slash && slash[1] ? slash + 1 : path;
-        uint8_t ent[2048];
+        uint8_t ent[4096];
         int mountpoint = !strcmp(path, "/") || st.st_ino == 2;   // a volume's root: LaunchServices registers no app on a volume whose root says no
         uint8_t *sf = NULL;
         if (al[2]) {                                       // volume attributes: from the volume's statfs (mounts first)
