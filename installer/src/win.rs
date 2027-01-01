@@ -83,6 +83,9 @@ fn image(pid: u32) -> Option<String> {
 }
 /// The processes whose program lies in this folder: (pid, name)
 pub fn running(dir: &Path) -> Vec<(u32, String)> {
+    // asked several times a second while the Mac runs: each program's path is looked up once (900 of them took a third of a processor)
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32, String), String>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()); let old = seen.take().unwrap_or_default(); let mut now = std::collections::HashMap::with_capacity(old.len() + 16);
     let want = format!("{}\\", dir.to_string_lossy().trim_end_matches('\\')).to_lowercase(); let mut v = Vec::new();
     unsafe {
         let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
@@ -90,12 +93,16 @@ pub fn running(dir: &Path) -> Vec<(u32, String)> {
         let mut ok = Process32FirstW(s, &mut e).is_ok();
         while ok {
             let n = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-            if image(e.th32ProcessID).map(|p| p.to_lowercase()).is_some_and(|p| p.starts_with(&want) && (n.to_lowercase().starts_with("xnuwin") || p.contains("\\out\\run\\"))) { v.push((e.th32ProcessID, n)); }
+            let key = (e.th32ProcessID, e.th32ParentProcessID, n);
+            if let Some(p) = old.get(&key).cloned().or_else(|| image(key.0).map(|p| p.to_lowercase())) {
+                if p.starts_with(&want) && (key.2.to_lowercase().starts_with("xnuwin") || p.contains("\\out\\run\\")) { v.push((key.0, key.2.clone())); }
+                now.insert(key, p);
+            }
             ok = Process32NextW(s, &mut e).is_ok();
         }
         let _ = CloseHandle(s);
     }
-    v
+    *seen = Some(now); v
 }
 /// The processor time a process has used, in seconds
 pub fn used(pid: u32) -> f64 { unsafe {

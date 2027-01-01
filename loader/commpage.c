@@ -7,8 +7,9 @@
 //   - nanotime data for mach_absolute_time(), which has no kernel fallback on
 //     x86_64: ns = (((rdtsc - tsc_base) << shift) * scale >> 32) + ns_base,
 //     spinning while the generation is 0. We calibrate the TSC against QPC.
-//   - the new gettimeofday block stays zero: libc then uses the gettimeofday
-//     syscall, which we serve.
+//   - the new gettimeofday block (+0xd0): the wall time at a mach time, good for a
+//     second; libc counts on from there, and older than that it makes the
+//     gettimeofday syscall, which writes the block anew (commpage_wall_time)
 
 #include "xnuwin.h"
 #include <cpuid.h>
@@ -91,6 +92,40 @@ static uint64_t nt_tsc_base, nt_ns_base;
 static uint32_t nt_scale;
 uint64_t commpage_mach_time(void) {
     return (uint64_t)(((unsigned __int128)(__rdtsc() - nt_tsc_base) * nt_scale) >> 32) + nt_ns_base;
+}
+// The wall time in ns since 1970 (gettimeofday, syscall 116), and the commpage's block for the next second of calls without a syscall.
+// Without it Apple's Swift compiler spent a fifth of its time asking for the time. It never steps back by less than 0.1 s: when our count
+// ran ahead of Windows' clock, it goes on from where it was, a little slower for a second. (A clock that was set is a real step.)
+uint64_t commpage_wall_time(uint64_t *mach) {
+    enum { S = 1000000000 };
+    static volatile LONG busy;
+    static uint64_t tick0, wall0; static double rate0;
+    int mine = 0;
+    for (int i = 0; i < 2000 && !(mine = !InterlockedExchange(&busy, 1)); i++) YieldProcessor();   // (its holder may be suspended: then without)
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t tick = commpage_mach_time(), wall = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) * 100;
+    if (mach) *mach = tick;
+    if (!mine) return wall;
+    double rate = 1;
+    if (tick0) {
+        uint64_t d = tick - tick0 < S ? tick - tick0 : S, last = wall0 + (uint64_t)((double)d * rate0);
+        if (last > wall && last - wall < S / 10) rate = 1 - (double)(last - wall) / S, wall = last;
+    }
+    tick0 = tick; wall0 = wall; rate0 = rate;
+    DWORD old;
+    volatile uint64_t *t = (volatile uint64_t *)(COMMPAGE + 0x0D0);  // _COMM_PAGE_NEWTIMEOFDAY_DATA
+    if (VirtualProtect(COMMPAGE, 0x1000, PAGE_READWRITE, &old)) {
+        t[0] = 0;                                           // TimeStamp_tick: being written (a reader looks at it before and after)
+        t[1] = wall / S;                                    // TimeStamp_sec
+        t[2] = (uint64_t)(((unsigned __int128)(wall % S) << 64) / S);   // TimeStamp_frac, in 1/2^64 s
+        t[3] = (uint64_t)(18446744073.709551616 * rate);    // Ticks_scale: 2^64 / ticks per second
+        t[4] = S;                                           // Ticks_per_sec: the block is good for so many
+        t[0] = tick;
+        VirtualProtect(COMMPAGE, 0x1000, PAGE_READONLY, &old);
+    }
+    InterlockedExchange(&busy, 0);
+    return wall;
 }
 // The window server is told of 4 at most (XNUWIN_WS_NCPU): drawing without a GPU, it wakes a thread for each processor for
 // every small piece, and with 36 the waking took longer than the drawing (a 30 a second video in a window: 19; 8: 27; 4: 30).

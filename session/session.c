@@ -28,6 +28,7 @@ unsigned sleep(unsigned);
 void *getpwnam(const char *);
 int strcmp(const char *, const char *);
 int strncmp(const char *, const char *, size_t);
+size_t strlen(const char *);
 char *strstr(const char *, const char *);
 typedef const void *CFTypeRef;
 #define RTLD_DEFAULT ((void *)-2)
@@ -44,15 +45,99 @@ static int run(char *const argv[]) {
     return waitpid_(pid, &st, 0) == pid ? (st >> 8) & 0xff : -1;
 }
 
-static int finder_pid(void) {                             // 0: not running
+// ---- the services of the apps ----------------------------------------------------------------------------------------------------
+// Off while the login runs (session/lean.sh: widgets and the menu bar ask for them at every login, 700 MB together), and here for the apps: Reminders without
+// remindd is empty, Clock without mobiletimerd has no timers, Mail without accountsd offers no account to set up. The first app that starts asks for them (loader/xnuwin.c,
+// app_services: it leaves WANT and waits until NOTYET is gone); if none does, they come GIVE_AFTER seconds after the login, for widgets and menu bar items that
+// ask again. launchd starts each only when somebody asks for it. They stay marked as off in launchd's list, which counts for a job's loading only: so the next login
+// is as small as this one, and a Mac set up earlier needs nothing changed.
+#define NOTYET "/private/var/run/xnuwin.services"
+#define WANT NOTYET ".want"
+enum { GIVE_AFTER = 90 };
+static const char *const for_apps[] = {
+    "accountsd", "akd", "amsaccountsd", "amsengagementd", "itunescloudd", "familycircled", "askpermissiond", "AskPermissionUI",   // accounts: Mail, Calendar, the stores
+    "remindd", "mobiletimerd", "siriactionsd", "weatherd", "newsd", "homed", "translationd", "tipsd", "financed",   // an app's own
+    "AddressBook.AssistantService", "coreservices.useractivityd", "synapse.contentlinkingd", "sociallayerd", "parsecd", "followupd",
+    "inputanalyticsd", "milod", "FolderActionsDispatcher", "ScriptMenuApp" };
+static int gui_uid;
+
+// launchctl's enable (808), disable (809) or bootstrap (800) for all of them, in one message: launchctl itself takes half a second for each
+static int launchd_jobs(int op) {
+    void *(*dict)(void *, void *, size_t) = sym("xpc_dictionary_create"), *(*array)(void *, size_t) = sym("xpc_array_create"), *(*pipe_)(u32, u32) = sym("xpc_pipe_create_from_port");
+    void (*setu)(void *, const char *, unsigned long long) = sym("xpc_dictionary_set_uint64"), (*setb)(void *, const char *, _Bool) = sym("xpc_dictionary_set_bool");
+    void (*setv)(void *, const char *, void *) = sym("xpc_dictionary_set_value"), (*adds)(void *, size_t, const char *) = sym("xpc_array_set_string");
+    int (*routine)(void *, unsigned long long, void *, void **, unsigned long long) = sym("_xpc_pipe_interface_routine"); u32 *port = sym("bootstrap_port");
+    if (!dict || !array || !pipe_ || !setu || !setb || !setv || !adds || !routine || !port) return -1;
+    void *d = dict(0, 0, 0), *a = array(0, 0), *reply = 0; char s[160];
+    for (unsigned i = 0; i < sizeof for_apps / sizeof *for_apps; i++) {
+        snprintf(s, sizeof s, op == 800 ? "/System/Library/LaunchAgents/com.apple.%s.plist" : "com.apple.%s", for_apps[i]); adds(a, ~(size_t)0, s); }
+    setu(d, "subsystem", 3); setu(d, "routine", (unsigned)op); setu(d, "type", 8); setu(d, "handle", (unsigned)gui_uid);   // 8: gui/<uid>
+    setv(d, op == 800 ? "paths" : "names", a); if (op == 800) setb(d, "by-cli", 1);
+    return routine(pipe_(*port, 0), 0, d, &reply, 0);
+}
+static void *give_services(void *none) {
+    int (*access_)(const char *, int) = sym("access"), (*unlink_)(const char *) = sym("unlink"), (*usleep_)(u32) = sym("usleep");
+    int t = 0; for (; t < GIVE_AFTER * 20 && access_(WANT, 0); t++) usleep_(50000);
+    int on = launchd_jobs(808), in = launchd_jobs(800), off = launchd_jobs(809);
+    unlink_(NOTYET); unlink_(WANT);
+    printf("session: the apps' services are there after %d s (%s): %d %d %d\n", t / 20, t < GIVE_AFTER * 20 ? "an app started" : "no app yet", on, in, off);
+    return none;
+}
+
+static int pid_named(const char *want) {                             // 0: not running
     int (*all)(int *, int) = sym("proc_listallpids"), (*pname)(int, char *, u32) = sym("proc_name");
     static int pids[4096];
     int n = all && pname ? all(pids, sizeof pids) : 0;
-    for (int i = 0; i < n && i < 4096; i++) { char nm[64] = ""; if (pname(pids[i], nm, sizeof nm) > 0 && !strcmp(nm, "Finder")) return pids[i]; }
+    for (int i = 0; i < n && i < 4096; i++) { char nm[64] = ""; if (pname(pids[i], nm, sizeof nm) > 0 && !strcmp(nm, want)) return pids[i]; }
+    return 0;
+}
+static int finder_pid(void) { return pid_named("Finder"); }
+// The wallpaper in the size of the screen. WallpaperAgent makes a copy of it for each width of the screen (its caches folder), but shows the original,
+// 6016 x 6016 for Apple's own, until it starts the next time. Core Animation, drawing without a GPU, keeps no picture that large: after a while it
+// was converted again for every frame (3D and films at 5 pictures a second instead of 60, and 320 MB more). So once a copy for a width appears that
+// was not there before, the agent is ended; launchd starts it again, and it takes the copy. (By name: it writes the same copy again at each start.)
+static void wallpaper_fits(const char *home) {
+    static unsigned long seen[512]; static int n = -1, wait_ = 0;
+    void *(*od)(const char *) = sym("opendir$INODE64"), *(*rd)(void *) = sym("readdir$INODE64"); int (*cd)(void *) = sym("closedir"), (*kill_)(int, int) = sym("kill");
+    if (!od || !rd || !cd || !kill_ || n >= 500) return;
+    char top[1100], dir[2200]; snprintf(top, sizeof top, "%s/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches", home);
+    int first = n < 0, fresh = 0; if (first) n = 0;
+    void *t = od(top); if (!t) return;
+    for (char *e; (e = rd(t)); ) {                         // struct dirent: the name is at 21
+        if (e[21] == '.') continue;
+        snprintf(dir, sizeof dir, "%s/%s", top, e + 21);
+        void *d = od(dir); if (!d) continue;
+        for (char *f; (f = rd(d)); ) {
+            const char *nm = f + 21; size_t l = strlen(nm); if (l < 5 || strcmp(nm + l - 4, ".png")) continue;
+            unsigned long h = 14695981039346656037ul; for (const char *c = nm; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ul;
+            int k = 0; while (k < n && seen[k] != h) k++;
+            if (k == n && n < 500) { seen[n++] = h; fresh = 1; }
+        }
+        cd(d);
+    }
+    cd(t);
+    if (first) return;                                     // what was there at the login is what it uses
+    if (fresh) { wait_ = 1; return; }                      // one round later: it is written by then, and a window still being resized gives more
+    if (!wait_) return;
+    wait_ = 0; int p = pid_named("WallpaperAgent");
+    if (p) printf("session: the wallpaper has a copy for this screen, its agent starts again: %d\n", kill_(p, 15));
+}
+
+static int app_pid(const char *app) {                       // the program of an app bundle; 0: not running
+    int (*all)(int *, int) = sym("proc_listallpids"), (*path)(int, char *, u32) = sym("proc_pidpath");
+    static int pids[4096]; char in[1100]; int l = snprintf(in, sizeof in, "%s/Contents/MacOS/", app);
+    int n = all && path ? all(pids, sizeof pids) : 0;
+    for (int i = 0; i < n && i < 4096; i++) { static char f[4096]; int k = path(pids[i], f, sizeof f - 1); if (k > l) { f[k] = 0; if (!strncmp(f, in, (size_t)l)) return pids[i]; } }
     return 0;
 }
 
+// Apple's mark of a program that runs before the login, as loginwindow has: on a Mac that is set up, WindowServer's library lets no
+// other connect until then ("not permitted to connect to or launch Window Server before login").
+__attribute__((used, section("__CGPreLoginApp,__cgpreloginapp"))) static const char before_login[4] = "yes";
+
 int main(int argc, char **argv) {
+    // a program that is a bundle ("/Applications/Name.app") is opened as Finder would: launchd starts it, which other
+    // programs need to reach it (Accessibility does not answer in an app this one started itself)
     if (argc < 2) { printf("usage: session <user> [program [args...] [-- program ...]]\n"); return 2; }
     // started by launchd in loginwindow's place ("loginwindow console"): the user from /Library/Xnuwin/session-user
     static char cuser[256];
@@ -99,7 +184,18 @@ int main(int argc, char **argv) {
     snprintf(gecos, sizeof gecos, "%s", *(char *const *)(pw + 40) ? *(char *const *)(pw + 40) : "");
     snprintf(home, sizeof home, "%s", *(char *const *)(pw + 48) ? *(char *const *)(pw + 48) : "/");
     snprintf(shell, sizeof shell, "%s", *(char *const *)(pw + 56) ? *(char *const *)(pw + 56) : "/bin/zsh");
+    wallpaper_fits(home);                                  // which copies of the wallpaper are there, before its agent runs
     int uid = *(const int *)(pw + 16), gid = *(const int *)(pw + 20);
+
+    // 0. the Mac is set up: Setup Assistant, which leaves this file, never runs here. Without it WindowServer takes the disk for an
+    // installer's (SLSRunningOnInstallerDisk), where any root process that checks in becomes the session's owner: AppSSODaemon did,
+    // some seconds after the login in about every third start, from launchd's session. WindowServer then looked for every app in that
+    // session, found none, and no app came to the front any more ("Failed to change the front application ... procNotFound").
+    int (*mk)(const char *, int, ...) = sym("open"), (*cl)(int) = sym("close");
+    int done = mk ? mk("/private/var/db/.AppleSetupDone", 0x1 | 0x200 | 0x800, 0644) : -1;       // O_WRONLY | O_CREAT | O_EXCL
+    if (done >= 0) { if (cl) cl(done); printf("session: marked as set up\n"); }
+    // the apps' services are not there yet (give_services)
+    if (argc > 2 && mk) { int (*rm)(const char *) = sym("unlink"); if (rm) rm(WANT); int f = mk(NOTYET, 0x1 | 0x200, 0644); if (f >= 0 && cl) cl(f); }
 
     // 1. the login's audit session: struct auditinfo_addr { auid, mask (8), termid (24), asid, flags (u64) }
     int (*setaudit)(const void *, int) = sym("setaudit_addr");
@@ -202,6 +298,9 @@ int main(int argc, char **argv) {
     set_props(d);
     printf("session after:\n"); show(current());
 
+    // WindowServer shows its own dark start picture until the login window takes it over, or a time limit ends it: take it, and put it away
+    CFTypeRef (*take)(int) = dlsym(sl, "SLSCreateCinematicBootWindowArray");
+    if (take) { CFTypeRef w = take(main_conn()); printf("session: WindowServer's start picture:\n"); if (w) show(w); else printf("(none)\n"); }
 
     // 5. what loginwindow does next: the login name (Terminal runs `login -pf <getlogin()>`); window restoration
     // off for the user (talagentd waits on the user's containermanagerd, which exits under xnuwin, and apps wait on
@@ -227,7 +326,7 @@ int main(int argc, char **argv) {
             "financed", "FolderActionsDispatcher", "gamed", "icdd", "intelligencecontextd", "intelligenceflowd",
             "intelligenceplatformd", "knowledge-agent", "knowledgeconstructiond", "mediaanalysisd",
             "MemorySlotNotification", "mobiletimerd", "newsd", "parentalcontrols.check", "photoanalysisd",
-            "photolibraryd", "proactived", "remindd", "routined", "ScriptMenuApp", "sharingd", "Siri.agent",
+            "proactived", "remindd", "routined", "ScriptMenuApp", "sharingd", "Siri.agent",
             "siriactionsd", "siriinferenced", "siriknowledged", "sirittsd", "SiriTTSTrainingAgent",
             "spotlightknowledged", "spotlightknowledged.importer", "spotlightknowledged.updater", "suggestd",
             "TextInputMenuAgent", "tipsd", "weatherd" };
@@ -251,6 +350,27 @@ int main(int argc, char **argv) {
             if (!run(lc)) noff++;
         }
         printf("session: unneeded agents off: %d more\n", noff);
+        // photolibraryd was among them once, and Photos opens its library through it (error 4103 without): on again, in a Mac set up then.
+        // launchd didn't load it for this login, so that too; it starts when an app asks for it
+        const char *pl = strstr(db, "<key>com.apple.photolibraryd</key>");
+        if (pl && (pl = strstr(pl + 33, "<")) && !strncmp(pl, "<true/>", 7)) {
+            lc[1] = "enable"; snprintf(target, sizeof target, "gui/%d/com.apple.photolibraryd", uid);
+            int on = run(lc);
+            char dom[24]; snprintf(dom, sizeof dom, "gui/%d", uid);
+            char *boot[] = { "/bin/launchctl", "bootstrap", dom, "/System/Library/LaunchAgents/com.apple.photolibraryd.plist", 0 };
+            printf("session: photolibraryd on again: %d, loaded: %d\n", on, run(boot));
+        }
+        // fskitd (lean.sh says why): off in a Mac set up before that too, and stopped, or diskarbitrationd waits for it with every disk
+        dfd = open_("/private/var/db/com.apple.xpc.launchd/disabled.plist", 0);
+        dn = dfd >= 0 ? read_(dfd, db, sizeof db - 1) : 0;
+        if (dfd >= 0) close_(dfd);
+        db[dn > 0 ? dn : 0] = 0;
+        if (!strstr(db, "<key>com.apple.filesystems.fskitd</key>")) {
+            lc[1] = "disable"; snprintf(target, sizeof target, "system/com.apple.filesystems.fskitd");
+            int off1 = run(lc);
+            lc[1] = "bootout";
+            printf("session: fskitd off: %d, stopped: %d\n", off1, run(lc));
+        }
         // ~/Library/Containers: the user's containermanagerd makes it, and it exits here at every start; without the
         // folder Finder crashes as it opens a window (DesktopServices' TContainerFetcher, a null node)
         int (*mkdir_)(const char *, int) = sym("mkdir");
@@ -262,11 +382,23 @@ int main(int argc, char **argv) {
         int made = mkdir_(lib, 0700);
         if (!made) chown_(lib, uid, gid);
         printf("session: %s: %s\n", lib, made ? "there" : "made");
+        int (*thread)(void **, const void *, void *(*)(void *), void *) = sym("pthread_create"); void *th; gui_uid = uid;
+        if (!thread || thread(&th, 0, give_services, 0)) give_services(0);
         snprintf(target, sizeof target, "gui/%d/com.apple.SystemUIServer.agent", uid);
         lc[1] = "kickstart"; lc[2] = target;
         printf("session: SystemUIServer: %d\n", run(lc));
     }
 
+    // the login keychain, which loginwindow makes at the first login and opens at each one: without it a new Mac greets its user with "A keychain
+    // cannot be found". The account has no password, so neither has the keychain; one that has is left closed, as macOS asks for it then
+    {
+        char id[16]; snprintf(id, sizeof id, "%d", uid);
+        char *kc[] = { "/bin/launchctl", "asuser", id, "/usr/bin/perl", "-e", "alarm 20; exec @ARGV", "/usr/bin/sudo", "-H", "-u", name, "/bin/zsh", "-c",
+            "k=\"$HOME/Library/Keychains/login.keychain-db\"; if [ ! -e \"$k\" ]; then mkdir -p \"$HOME/Library/Keychains\"; security create-keychain -p '' \"$k\" && "
+            "security list-keychains -d user -s \"$k\" && security default-keychain -d user -s \"$k\" && security set-keychain-settings \"$k\" && echo 'session: login keychain made'; fi; "
+            "security unlock-keychain -p '' \"$k\" 2>/dev/null", 0 };
+        printf("session: login keychain open: %d\n", run(kc));
+    }
     // 6. the programs, as the user
     int (*spawn)(int *, const char *, const void *, const void *, char *const[], char *const[]) = sym("posix_spawn");
     int (*attr_init)(void *) = sym("posix_spawnattr_init");
@@ -285,6 +417,7 @@ int main(int argc, char **argv) {
         if (strncmp(*e, "HOME=", 5) && strncmp(*e, "USER=", 5) && strncmp(*e, "LOGNAME=", 8) && strncmp(*e, "SHELL=", 6)) env[ne++] = *e;
     env[ne] = 0;
     int front_pid = 0;
+    int (*usleep_)(u32) = sym("usleep");
     for (int i = 2; i < argc; ) {
         int j = i;
         while (j < argc && strcmp(argv[j], "--")) j++;
@@ -292,6 +425,15 @@ int main(int argc, char **argv) {
         for (int k = i; k < j && na < 63; k++) args[na++] = argv[k];
         args[na] = 0;
         if (!na) { i = j + 1; continue; }                  // "--" alone: the whole login, with no app of its own
+        size_t al = strlen(args[0]);
+        if (al > 4 && !strcmp(args[0] + al - 4, ".app")) {
+            char id[16]; snprintf(id, sizeof id, "%d", uid);
+            char *op[] = { "/bin/launchctl", "asuser", id, "/usr/bin/open", "-a", args[0], 0 };
+            int r = run(op), t = 0;
+            for (; t < 100 && !(front_pid = app_pid(args[0])); t++) usleep_(100000);
+            printf("session: opened %s: %d (pid %d)\n", args[0], r, front_pid);
+            i = j + 1; continue;
+        }
         void *attr = 0; int pid = 0, sr = -1;
         if (spawn && attr_init && set_uid && set_gid && !attr_init(&attr)) {
             set_gid(&attr, gid); set_uid(&attr, uid);
@@ -329,6 +471,7 @@ int main(int argc, char **argv) {
     int (*alive)(int, int) = sym("kill"), finder = 0, times = 0;
     for (int s = 0;; s += 3) {
         sleep(3);
+        wallpaper_fits(home);
         if (s >= 600) s = times = 0;
         if (finder && alive && !alive(finder, 0)) continue;
         int had = finder; finder = finder_pid();

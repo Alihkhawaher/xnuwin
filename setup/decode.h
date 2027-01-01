@@ -10,3 +10,8 @@ int inflate_zlib(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap,
 
 // One .xz stream whose first block holds out_len bytes, LZMA2 only (pbzx chunks): 0 or -1
 int xz_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len);
+
+// lzfse.c: LZFSE; LZVN alone (*out_len: where to begin in out, then where it ended). bunzip.c: bzip2. 0, or -1
+int lzfse_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len);
+int lzvn_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len);
+int bunzip(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len);

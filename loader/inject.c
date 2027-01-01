@@ -22,6 +22,7 @@
 #include "xnuwin.h"
 #include "mem.h"
 #include "../common/inject.h"
+#include "../common/proto.h"
 
 static char root_dir[LD_PATH];        // for the shared cache's index
 static unsigned kinds = ~0u;           // bit per SITE_* kind
@@ -299,11 +300,72 @@ static int apply_blend(unsigned char *q, int ti) {
     return 1;
 }
 
+// ---- a big file outside the index ------------------------------------------------------
+// Scanned once, not in every process: clang is 265 MB, and each start of it read and scanned them all (1.1 s). A new
+// kind of site needs a new INJECT_FILE_MAGIC. XNUWIN_SCAN_CACHE=0: not used.
+#define BIG_FILE (1u << 20)
+static uint64_t fnv64(const uint8_t *p, uint64_t n) { uint64_t h = 14695981039346656037ull; while (n--) h = (h ^ *p++) * 1099511628211ull; return h; }
+static int is_temporary(const char *p) {                   // (each would leave a file behind for ever)
+    if (!strncmp(p, "/private", 8)) p += 8;
+    return !strncmp(p, "/tmp/", 5) || !strncmp(p, "/var/folders/", 13) || !strncmp(p, "/var/tmp/", 9);
+}
+static int file_key(HANDLE h, const char *mac_path, const uint8_t *head, uint64_t len, inject_file_header *k) {
+    FILE_BASIC_INFO b; LARGE_INTEGER sz;
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &b, sizeof b) || !GetFileSizeEx(h, &sz)) return 0;
+    *k = (inject_file_header){ .size = (uint64_t)sz.QuadPart, .mtime = (uint64_t)b.LastWriteTime.QuadPart, .ctime = (uint64_t)b.ChangeTime.QuadPart,
+                               .path = fnv64((const uint8_t *)mac_path, strlen(mac_path)), .head = fnv64(head, len < 4096 ? len : 4096) };
+    memcpy(k->magic, INJECT_FILE_MAGIC, 8);
+    return 1;
+}
+static void file_sites_path(char *out, size_t n, const inject_file_header *k, const char *more) {
+    snprintf(out, n, "%s%s\\.xnuwin\\inject-files%s%016llx.idx%s", strncmp(root_dir, "\\\\", 2) ? "\\\\?\\" : "", root_dir, "\\", (unsigned long long)k->path, more);
+}
+static int file_sites_load(const inject_file_header *k, inject_site **sites) {   // how many, -1: not known
+    char path[LD_PATH]; int n = -1; DWORD got; inject_file_header f; LARGE_INTEGER sz;
+    file_sites_path(path, sizeof path, k, "");
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (ReadFile(h, &f, sizeof f, &got, NULL) && got == sizeof f && !memcmp(&f, k, offsetof(inject_file_header, nsites)) &&
+        GetFileSizeEx(h, &sz) && (uint64_t)sz.QuadPart == sizeof f + (uint64_t)f.nsites * sizeof(inject_site) && f.nsites < 1u << 24) {
+        DWORD want = f.nsites * (DWORD)sizeof(inject_site);
+        inject_site *s = malloc(want + 1);
+        if (s && ReadFile(h, s, want, &got, NULL) && got == want) { *sites = s; n = (int)f.nsites; } else free(s);
+    }
+    CloseHandle(h);
+    return n;
+}
+static void file_sites_save(inject_file_header k, const inject_site *sites, int n) {   // written aside, then renamed into place
+    char path[LD_PATH], tmp[LD_PATH], end[32]; DWORD w, w2 = 0, want = (DWORD)n * (DWORD)sizeof(inject_site);
+    snprintf(tmp, sizeof tmp, "%s%s\\.xnuwin\\inject-files", strncmp(root_dir, "\\\\", 2) ? "\\\\?\\" : "", root_dir);
+    CreateDirectoryA(tmp, NULL);
+    snprintf(end, sizeof end, ".%lu.tmp", GetCurrentProcessId());
+    file_sites_path(path, sizeof path, &k, ""); file_sites_path(tmp, sizeof tmp, &k, end);
+    k.nsites = (uint32_t)n;
+    HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BOOL ok = WriteFile(h, &k, sizeof k, &w, NULL) && w == sizeof k && (!want || (WriteFile(h, sites, want, &w2, NULL) && w2 == want));
+    CloseHandle(h);
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) DeleteFileA(tmp);
+}
+
 // ---- a mapping -------------------------------------------------------------------------
 // p holds the file's bytes [file_off, file_off + len) (one mmap, or the __TEXT of an
 // image the loader mapped itself). The sites inside that range are applied.
+// Xcode's simulator: the address of its shared cache, in the program that builds the cache and in the dyld_sim that maps it
+// (movabs reg, 0x7FF800000000; one place in the first, two in the second), becomes one where Windows has nothing (common/proto.h).
+static void sim_cache_address(const char *mac_path, unsigned char *p, uint64_t len) {
+    const char *s = mac_path ? strrchr(mac_path, '/') : NULL;
+    if (!s || (strcmp(s, "/dyld_sim") && strcmp(s, "/update_dyld_sim_shared_cache"))) return;
+    const uint64_t was = SIM_CACHE_APPLE, now = SIM_CACHE_BASE;
+    int n = 0;
+    for (uint64_t i = 0; i + 10 <= len; i++)
+        if ((p[i] == 0x48 || p[i] == 0x49) && (p[i + 1] & 0xF8) == 0xB8 && !memcmp(p + i + 2, &was, 8)) { memcpy(p + i + 2, &now, 8); n++; i += 9; }
+    VLOG("%s: the shared cache's address changed in %d places\n", mac_path, n);
+}
+
 void inject_mapping(const char *mac_path, const char *win_path, const uint8_t *whole, uint64_t whole_len,
                     uint64_t file_off, unsigned char *p, uint64_t len) {
+    sim_cache_address(mac_path, p, len);
     if (!kinds || len < 32) return;
     const inject_site *sites = NULL;
     inject_site *scanned = NULL;
@@ -320,10 +382,17 @@ void inject_mapping(const char *mac_path, const char *win_path, const uint8_t *w
             from = "scan";
             goto apply;
         }
-        HANDLE h = CreateFileA(win_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        extern HANDLE bsd_open_program(const char *);
+        HANDLE h = bsd_open_program(win_path);
         if (h == INVALID_HANDLE_VALUE) return;
         LARGE_INTEGER sz;
         GetFileSizeEx(h, &sz);
+        static int keep = -1;
+        if (keep < 0) { const char *e = getenv("XNUWIN_SCAN_CACHE"); keep = !e || strcmp(e, "0"); }
+        inject_file_header key;
+        int known = keep && sz.QuadPart >= BIG_FILE && !is_temporary(mac_path) && file_key(h, mac_path, p, len, &key);
+        if (known && (n = file_sites_load(&key, &scanned)) >= 0) { CloseHandle(h); sites = scanned; from = "kept scan"; goto apply; }
+        n = 0;
         uint8_t *buf = malloc((size_t)sz.QuadPart);
         uint64_t total = 0;
         DWORD got;
@@ -334,13 +403,14 @@ void inject_mapping(const char *mac_path, const char *win_path, const uint8_t *w
         if (buf && total == (uint64_t)sz.QuadPart) {
             int want = inject_scan_file(buf, total, NULL, 0);
             if (want > 0 && (scanned = malloc(sizeof *scanned * (size_t)want))) n = inject_scan_file(buf, total, scanned, want);
+            if (known && (want <= 0 || scanned)) file_sites_save(key, scanned, n);
         }
         free(buf);
         sites = scanned;
         from = "scan";
     }
 apply:
-    if (n > 0) inject_apply(mac_path, from, sites, n, file_off, p, len);
+    if (n > 0) inject_apply(mac_path, from, sites, n, file_off, p, len, len);
     free(scanned);
 }
 
@@ -354,14 +424,15 @@ int inject_wants(uint32_t kind) {                          // SITE_BLITBUF, SITE
     int ws = is_window_server();
     return (kinds & (1u << kind)) && ((kind != SITE_BLITBUF && kind != SITE_BLEND) || ws);
 }
-void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len) {
+// more: how much of the file is readable at p, len or beyond it (a site is recognised by what follows it, too)
+void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len, uint64_t more) {
     if (!kinds || n <= 0) return;
     const char *mac_path = name;
     int ti = tramp_near((uint64_t)p);
     if (ti < 0) DIE("%s: no room for a syscall trampoline near %p\n", mac_path, (void *)p);
     DWORD old, tmp;
     VirtualProtect(tramps[ti], TRAMP_SPAN, PAGE_READWRITE, &tmp);
-    if (!VirtualProtect(p, len, PAGE_EXECUTE_READWRITE, &old))
+    if (!VirtualProtect(p, len, PAGE_EXECUTE_READWRITE, &old) && !VirtualProtect(p, len, PAGE_EXECUTE_WRITECOPY, &old))   // (a view of a section)
         DIE("%s: cannot make the mapping writable for injection (error %lu)\n", mac_path, GetLastError());
     int done[SITE_KINDS] = { 0 }, bad = 0;
     for (int i = 0; i < n; i++) {
@@ -369,7 +440,7 @@ void inject_apply(const char *name, const char *from, const inject_site *sites, 
         if (!inject_wants(s->kind)) continue;
         if (s->off < file_off || s->off + s->len > file_off + len) continue;   // not in this mapping
         unsigned char *q = p + (s->off - file_off);
-        uint64_t avail = file_off + len - s->off;
+        uint64_t avail = file_off + more - s->off;
         int ok = s->kind == SITE_SYSCALL10 ? apply_syscall10(q, ti) : s->kind == SITE_SYSCALL7 ? apply_syscall7(q, ti) :
                  s->kind == SITE_GSNEG ? apply_gsneg(q) : s->kind == SITE_SIDT ? apply_sidt(q, s->len, avail) :
                  s->kind == SITE_TSD ? apply_tsd(q, ti) : s->kind == SITE_TSDCLEAR ? apply_tsdclear(q, ti) :

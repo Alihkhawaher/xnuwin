@@ -8,11 +8,11 @@ function Get-LongPath([string]$p) {          # one spelling for comparing (C:\Us
     if ([XnuwinStop.K]::GetLongPathNameW($p, $b, 1024)) { $b.ToString() } else { $p }
 }
 $out = Get-LongPath (Resolve-Path (Join-Path $PSScriptRoot '..\out')).Path
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'memguard\.ps1' } |
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'memguard\.ps1' } |   # $PID: the guard itself, when it calls this
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 for ($i = 0; $i -lt 10; $i++) {
     # the program's path; Windows sometimes reports none (a process in the middle of an exec): its command line's first word
-    $p = @(Get-CimInstance Win32_Process -Filter "Name like 'xnuwin%' or CommandLine like '%xnuwin%'" | Where-Object {
+    $p = @(Get-CimInstance Win32_Process -Filter "Name like 'xnuwin%' or CommandLine like '%xnuwin%' or ExecutablePath like '%\\out\\run\\%'" | Where-Object {
         $exe = if ($_.ExecutablePath) { $_.ExecutablePath } elseif ($_.CommandLine -match '^\s*"([^"]+)"|^\s*(\S+)') { "$($Matches[1])$($Matches[2])" } else { '' }
         $exe -and (Get-LongPath $exe).StartsWith($out + '\', 'OrdinalIgnoreCase') -and $Keep -notcontains [int]$_.ProcessId })
     if (-not $p) { break }

@@ -14,6 +14,7 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
                  xw_resp *r, uint8_t **out, uint32_t *outlen);
 
 // a file's contents as a section (a new handle): [*offset, *offset + *size) of it
+int vfs_cache_dir(uint64_t mid, char *dir, size_t n, uint64_t *stamp);
 HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *offset, int *err);
 int vfs_mounted(void);                 // any mounts: the server stays up
 

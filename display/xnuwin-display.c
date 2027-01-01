@@ -293,6 +293,9 @@ static void shot(const char *path) {
 static HANDLE input_ev;               // --event: set after each event
 static long n_events;
 static void push(uint32_t type, uint32_t code, int32_t x, int32_t y, int32_t dx, int32_t dy, uint32_t down) {
+    // XNUWIN_SCROLL=windows: the wheel as on Windows. macOS turns it round ("natural" scrolling), so it goes in turned round already
+    static int turn; if (!turn) { const char *v = getenv("XNUWIN_SCROLL"); turn = v && !strcmp(v, "windows") ? -1 : 1; }
+    if (type == XWD_EV_SCROLL) { dx *= turn; dy *= turn; }
     uint32_t head = hdr->ev_head;
     if (head - hdr->ev_tail >= XWD_EVQ) return;                    // full: the server is behind; drop
     xwd_event *e = &hdr->ev[head % XWD_EVQ];
@@ -492,7 +495,8 @@ int main(int argc, char **argv) {
     if (!seam_path[0]) { ShowWindow(wnd, SW_SHOWNOACTIVATE); if (!test) note_open(wc.hInstance); }
     else seamless_init(seam_path, hdr, view, push);
 
-    // the device
+    // the device (not for the windows of seamless mode: GDI draws those from the section)
+    if (!seam_path[0]) {
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&factory), "CreateDXGIFactory2");
     if (getenv("XNUWIN_WARP")) warp = 1;       // no graphics card: it is busy with something else
     IDXGIAdapter1 *ad = NULL;
@@ -520,15 +524,17 @@ int main(int argc, char **argv) {
     make_source(cpu);
     fprintf(stderr, "xnuwin-display: %s\n", zero_copy ? "zero-copy (the VRAM section is a D3D12 heap)" : "CPU copy into an upload buffer");
     apply_mode();
+    }
     if (test) CreateThread(NULL, 0, pattern_thread, NULL, 0, NULL);
-    else { extern void sound_start(void); sound_start(); }      // sound.c
+    else if (!getenv("XNUWIN_SOUND") || strcmp(getenv("XNUWIN_SOUND"), "0")) { extern void sound_start(void); sound_start(); }      // sound.c
 
     LARGE_INTEGER qf, t0, t1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&t0);
     long n = 0, n0 = 0;
     while (!quit && (frames < 0 || n < frames)) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
-        if (hdr->mode_gen != cur_gen) apply_mode();
+        if (seam_path[0]) { cur_w = hdr->width; cur_h = hdr->height; cur_row = hdr->row_bytes; }
+        else if (hdr->mode_gen != cur_gen) apply_mode();
         if (seam_path[0]) {                                // no swap chain on screen: a vblank every 16 ms, and the windows
             Sleep(16);
             LARGE_INTEGER q; QueryPerformanceCounter(&q);

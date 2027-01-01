@@ -60,6 +60,8 @@ running straight on Windows.
   The signature isn't valid for Apple's kernel; xnuwin reads entitlements from it without verifying them.
 - It names the user (`SLSSetLoginName`: WindowServer takes the uid, gid and groups from the user's directory record),
   sets the session's properties and marks the login done.
+- It takes WindowServer's start picture away (`SLSCreateCinematicBootWindowArray`), as loginwindow does. Until then, or for
+  20 seconds after the login, WindowServer shows only a dark grey, and the first app's window stayed dark for 15 seconds.
 - It asks launchd for the user's GUI domain (`create_and_switch_to_per_session_launchd`), asking again while launchd
   answers 125, so the apps and the agents launchd starts for them are in the user's Aqua domain.
 - `xnuwin-session <user> program [args] -- program ...` then starts the programs as the user (posix_spawn with the
@@ -90,7 +92,9 @@ NotificationCenter (it needs the Dock). mDNSResponder stays off because xnuwin's
 names. The list, and the reason for each group, is in the script. A boot then runs about 150 processes, about 5.5 GB.
 
 **Run** by `setup-session.ps1`, as root, with no session running (launchd writes its database back as it runs); it
-takes effect at the next boot. `lean.sh --undo` turns the jobs back on:
+takes effect at the next boot. Apps get what they need of the user's agents all the same: the login program loads those (`for_apps` in
+`session/session.c`) when the first app starts, or 90 s after the login, and leaves them marked as off, so the next login is as small again.
+`lean.sh --undo` turns the jobs back on:
 
 ```powershell
 $env:XNUWIN_UID = '0'; .\out\xnuwin.exe --root "$env:USERPROFILE\.macos" /bin/sh /Library/Xnuwin/lean.sh --undo

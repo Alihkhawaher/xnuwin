@@ -15,32 +15,38 @@ pb=/usr/libexec/PlistBuddy
 # the system's daemons
 sys="AmbientDisplayAgent MobileSoftwareUpdate.CleanupPreparePathService SubmitDiagInfo
 analyticsd aslmanager backupd biomed bluetoothd cmio.registerassistantservice contextstored dmd
-mobile.softwareupdated softwareupdated suhelperd osanalytics.osanalyticshelper spindump storagekitd usbmuxd
+softwareupdated osanalytics.osanalyticshelper spindump storagekitd usbmuxd
 XProtect.daemon.scan.startup XprotectFramework.PluginService mDNSResponder.reloaded PerfPowerServices
-PerfPowerServicesExtended locationd airportd mobileassetd coreduetd nsurlsessiond_privileged apsd nehelper
+PerfPowerServicesExtended locationd airportd coreduetd apsd nehelper
 powerexperienced corebrightnessd systemstatusd wifip2pd audiomxd cloudd netbiosd timed
 icloud.findmydeviced icloud.searchpartyd findmy.findmybeaconingd accessoryupdaterd nearbyd WirelessRadioManager
-audioanalyticsd adid"
+audioanalyticsd adid filesystems.fskitd"
 # (the last two lines: Find My, updates of accessories, ultra wideband, radios, sound statistics, advertising ids)
+# (fskitd: file systems outside the kernel. It needs a kernel part that is not here and ended at each start, every 10 s from the moment
+# diskarbitrationd asked for it, which waited for it with the probe of each disk; off, it probes with Apple's own tools at once)
 # (netbiosd, timed: Windows does their work itself, names and the clock, and their open ports made Windows' firewall ask at the first start)
 # AirPlayXPCHelper stays: it serves com.apple.coremedia.routingcontext.xpc, without which streams in a browser have no sound.
-# (asset downloads, Duet's usage learning, background downloads as root, push notifications, VPN, power and
+# mobileassetd, nsurlsessiond_privileged, suhelperd and mobile.softwareupdated stay on, started when asked: Xcode fetches its iPhone and
+# Watch components through them, and whoever installs Xcode does not know that a service was off.
+# (Duet's usage learning, push notifications, VPN, power and
 # brightness policy, the menu bar's status items: nothing for them to do here, about 30 MB each)
 # (locationd and airportd deadlock at start: airportd's Wi-Fi queue asks locationd for a CoreLocation client and
 # waits, while locationd's queue asks airportd for the Wi-Fi interface and waits; Finder waits on airportd behind
 # them, and gets no window. Location services have nothing to locate with here. With locationd off, airportd
 # still waits on itself: with no Wi-Fi interface it asks its own XPC service for the virtual interfaces, and nothing
 # answers. Off, Finder's AirDrop check fails at once and it gets its window.)
-# (wifip2pd, audiomxd, and below cloudpairing, security.agent and heard: no Wi-Fi, Bluetooth, hearing aids or audio session
+# (wifip2pd, audiomxd, and below cloudpairing and heard: no Wi-Fi, Bluetooth, hearing aids or audio session
 # hardware here, so each ended at once and launchd started it again, about 100 times in an hour. With launchd, configd and the
 # log that was 22 processor cores with nobody at the Mac; 0.5 without them.)
-# (the system's cloudd asks nsurlsessiond_privileged, off above, for a session again and again, 2,000 times a second)
+# (the system's cloudd asked nsurlsessiond_privileged, then off, for a session again and again, 2,000 times a second)
 # (mDNSResponder: xnuwin-server answers host names on its socket with Windows' resolver; the real one would need the
 # Mac's network configuration, and would take that socket.
 # PowerLog: PerfPowerServices relays each client's request to PerfPowerServicesExtended and waits; the helper exits
 # a second after each start, so clients wait for ever: locationd, and through it airportd and Finder. Turned off, a
 # client's request fails at once.)
 # the user's agents (on top of those the session turns off)
+# (off here means: not at the login. What the apps need of them, session.c loads when the first app starts: for_apps. Not among those: cloudd, with which
+# secd crashed every 10 s with no Apple account, transparencyd, 1.5 processor cores for ever, gamed, which crashed as Chess started, and passd, Apple Pay)
 usr="AMPDeviceDiscoveryAgent CommCenter XProtect.agent.scan.startup XprotectFramework.PluginService cdpd dmd
 followupd identityservicesd telephonyutilities.callservicesd spindump_agent transparencyd ScreenTimeAgent
 corespotlightd notificationcenterui.agent quicklook.ThumbnailsAgent WindowManager.agent bird cloudd accountsd
@@ -48,7 +54,7 @@ coreservices.uiagent pbs
 amsengagementd itunescloudd parsecd passd Safari.PasswordBreachAgent SafariBookmarksSyncAgent SafariNotificationAgent
 sociallayerd synapse.contentlinkingd translationd inputanalyticsd donotdisturbd coreservices.useractivityd
 siri.context.service geod accessibility.mediaaccessibilityd akd
-BTServer.cloudpairing security.agent accessibility.heard
+BTServer.cloudpairing accessibility.heard
 homed findmy.findmylocateagent icloud.searchpartyuseragent milod wifi.WiFiAgent familycircled intelligentroutingd
 CallHistoryPluginHelper CallHistorySyncHelper"
 # (the last two lines: Home accessories, Find My, places, Wi-Fi's dialogs, Family Sharing, AirPlay's guesses, calls)
@@ -59,9 +65,10 @@ appleseed.seedusaged.postinstall askpermissiond AskPermissionUI assistant_cdmd a
 cloudpaird ContextStoreAgent CoreLocationAgent corespeechd diagnostics_agent duetexpertd ExpansionSlotNotification
 financed FolderActionsDispatcher gamed icdd intelligencecontextd intelligenceflowd intelligenceplatformd knowledge-
 agent knowledgeconstructiond mediaanalysisd MemorySlotNotification mobiletimerd newsd parentalcontrols.check
-photoanalysisd photolibraryd proactived remindd routined ScriptMenuApp sharingd Siri.agent siriactionsd siriinferenced
+photoanalysisd proactived remindd routined ScriptMenuApp sharingd Siri.agent siriactionsd siriinferenced
 siriknowledged sirittsd SiriTTSTrainingAgent spotlightknowledged spotlightknowledged.importer
 spotlightknowledged.updater suggestd TextInputMenuAgent tipsd weatherd"
+# (photolibraryd stays: Photos opens its library through it, "The library could not be opened (4103)" without. launchd starts it only when an app asks.)
 # (NotificationCenter needs the Dock, which the seamless session doesn't run: "Dock connection invalid!", abort.
 # Started late, on demand: QuickLook's thumbnails for Finder (500 MB), Stage Manager's WindowManager (Windows places
 # the windows), iCloud, the Gatekeeper dialogs' agent, the Services menu: 1.2 GB together)

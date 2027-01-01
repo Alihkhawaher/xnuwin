@@ -9,6 +9,10 @@
 //   - the TEB swap that gives macOS code its %gs thread storage (xnuwin.h)
 
 #include "xnuwin.h"
+extern void bsd_names_win(char *, size_t);         // bsd.c: names Windows cannot have
+extern size_t bsd_names_mac(char *);
+extern HANDLE bsd_open_program(const char *);
+extern int bsd_full_name(const char *, char *, size_t);   // a Windows path, whole; of any length
 #include <ctype.h>
 #include "../common/timeres.h"
 #include <psapi.h>
@@ -108,17 +112,21 @@ void xnuwin_crash_info(void) {
 }
 // A macOS program that leaks must not take the PC with it: a Mac swaps and warns, but Windows refuses every program's
 // allocations once the commit limit is reached (a preview agent that retried a failing step for ever reached 45 GB in
-// ten minutes). So each process may commit XNUWIN_PROCESS_GB at most (default 12, 0: no limit), by a job object. The
+// ten minutes). So each process may commit XNUWIN_PROCESS_GB at most (0: no limit; not set: a third of the PC's
+// memory, 2 GB at least and 12 at most), by a job object. The
 // programs it starts are in the same job, so only the first one makes it.
 static void limit_memory(void) {
-    char v[16] = ""; int gb = GetEnvironmentVariableA("XNUWIN_PROCESS_GB", v, sizeof v) ? atoi(v) : 12;
+    char v[16] = ""; int set = GetEnvironmentVariableA("XNUWIN_PROCESS_GB", v, sizeof v) != 0;
+    MEMORYSTATUSEX ms = { .dwLength = sizeof ms };
+    GlobalMemoryStatusEx(&ms);
+    uint64_t third = ms.ullTotalPhys / 3, limit = set ? (uint64_t)(atoi(v) > 0 ? atoi(v) : 0) << 30 : third < (2ull << 30) ? 2ull << 30 : third > (12ull << 30) ? 12ull << 30 : third;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
-    if (gb <= 0) return;
+    if (!limit) return;
     if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) &&
         (li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY)) return;   // inherited
     memset(&li, 0, sizeof li);
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-    li.ProcessMemoryLimit = (SIZE_T)gb << 30;
+    li.ProcessMemoryLimit = (SIZE_T)limit;
     HANDLE job = CreateJobObjectA(NULL, NULL);             // the handle stays open: the job lives as long as its processes
     if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) || !AssignProcessToJobObject(job, GetCurrentProcess()))
         VLOG("no memory limit for this process (error %lu)\n", GetLastError());
@@ -133,7 +141,7 @@ static int early_fault(const EXCEPTION_RECORD *r) {
     extern int shreg_first_write(uint64_t a), bsd_grow_fault(uint64_t a);
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return 0;
     uint64_t kind = r->ExceptionInformation[0], a = r->ExceptionInformation[1];
-    return (kind == 1 && shreg_first_write(a)) || mem_fault(a) || bsd_grow_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
+    return (kind == 1 && (shreg_first_write(a) || bsd_copy_fault(a))) || mem_fault(a) || bsd_grow_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
 }
 static void WINAPI before_dispatch(EXCEPTION_RECORD *r, CONTEXT *c) { if (early_fault(r)) pNtContinue(c, FALSE); }
 static void hook_dispatch(void) {
@@ -154,6 +162,9 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     extern int shreg_first_write(uint64_t a);
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] == 1 &&
         shreg_first_write(ep->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+    // or of a copy that is a view so far (bsd.c), likewise
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] == 1 &&
+        bsd_copy_fault(ep->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
     // a first touch of lazily committed memory (mem.c), likewise
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && mem_fault(ep->ExceptionRecord->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -427,6 +438,17 @@ void tmark(const char *what) {
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), s, (DWORD)k, &n, NULL);
 }
 
+// The first app of a login has the services of the apps loaded (session/session.c, give_services), before it looks for them: some 50 ms. Later apps find
+// the login's note gone. macOS's own programs with a bundle (Finder, the Dock: /System/Library) and the parts of an app (widgets) do not count.
+static void app_services(const char *mac) {
+    if (!strstr(mac, ".app/Contents/MacOS/") || strstr(mac, ".appex/") || strstr(mac, ".xpc/") || !strncmp(mac, "/System/Library/", 16)) return;
+    char f[LD_PATH + 64], w[LD_PATH + 64]; snprintf(f, sizeof f, "%s\\private\\var\\run\\xnuwin.services", root_dir); snprintf(w, sizeof w, "%s.want", f);
+    if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) return;
+    HANDLE h = CreateFileA(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL); if (h == INVALID_HANDLE_VALUE) return;
+    CloseHandle(h);
+    for (int i = 0; i < 300 && GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES; i++) Sleep(10);      // 3 s at most: no login runs, or it hangs
+}
+
 int main(int argc, char **argv) {
     prof_start = prof_now();
     tmark("main");
@@ -557,12 +579,14 @@ int main(int argc, char **argv) {
     if (argv[i][0] == '/' && argv[i][1] != '/') {      // a macOS path: under the root (xnuwin /bin/bash)
         snprintf(exe, sizeof exe, "%s%s", root_dir, argv[i]);
         for (char *c = exe; *c; c++) if (*c == '/') *c = '\\';
-    } else if (!GetFullPathNameA(argv[i], sizeof exe, exe, NULL)) usage();
+        bsd_names_win(exe + strlen(root_dir), sizeof exe - strlen(root_dir));
+    } else if (!bsd_full_name(argv[i], exe, sizeof exe)) usage();
     if (exec_path) snprintf(mac, sizeof mac, "%s", exec_path);
     else {                             // the macOS path of a file under the root (else its Windows path, /-separated)
         size_t rn = strlen(root_dir);
         snprintf(mac, sizeof mac, "%s", !_strnicmp(exe, root_dir, rn) && exe[rn] == '\\' ? exe + rn : exe);
         for (char *c = mac; *c; c++) if (*c == '\\') *c = '/';
+        bsd_names_mac(mac);
     }
     // An app bundle started from Windows begins in "/", as launchd and LaunchServices start every app. A Windows
     // folder outside the root has no macOS path, so getcwd() fails, and code that doesn't check it breaks: OpenCL
@@ -584,7 +608,7 @@ int main(int argc, char **argv) {
     for (int hop = 0; hop < 4; hop++) {
         char line[512] = "";
         ntfs_program(exe, sizeof exe, mac);
-        HANDLE h = CreateFileA(exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE h = bsd_open_program(exe);
         DWORD got = 0;
         if (h != INVALID_HANDLE_VALUE) { ReadFile(h, line, sizeof line - 1, &got, NULL); CloseHandle(h); }
         else {                                             // in the system volume
@@ -611,6 +635,7 @@ int main(int argc, char **argv) {
         snprintf(mac, sizeof mac, "%s", interp);
         snprintf(exe, sizeof exe, "%s%s", root_dir, interp);
         for (char *c = exe; *c; c++) if (*c == '/') *c = '\\';
+        bsd_names_win(exe + strlen(root_dir), sizeof exe - strlen(root_dir));
     }
 
     // apple[]: what XNU's exec passes besides argv and envp
@@ -623,13 +648,23 @@ int main(int argc, char **argv) {
     snprintf(munge_s, sizeof munge_s, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
     snprintf(entropy_s, sizeof entropy_s, "malloc_entropy=0x%llx,0x%llx", (unsigned long long)rnd[1], (unsigned long long)rnd[2]);
     snprintf(th_port_s, sizeof th_port_s, "th_port=0x%x", b->thread_port);   // libpthread's main thread port
-    char *apple[] = { exec_s, munge_s, entropy_s, th_port_s, NULL };
+    // A program of Xcode's simulator (iOS, watchOS): its libmalloc ends without executable_boothash, 20 bytes that stay the same for one
+    // program (from the path here). macOS 15's own does not ask for it.
+    static char boothash_s[72];
+    int sim = strstr(mac, "/CoreSimulator/") != NULL;
+    for (char **e = g_envp; !sim && e && *e; e++) sim = !strncmp(*e, "DYLD_ROOT_PATH=", 15);
+    if (sim) {
+        int k = snprintf(boothash_s, sizeof boothash_s, "executable_boothash=");
+        for (int w = 0; w < 5; w++) { uint32_t h = 2166136261u + 977u * (uint32_t)w; for (const char *c = mac; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u; k += snprintf(boothash_s + k, sizeof boothash_s - k, "%08x", h); }
+    }
+    char *apple[] = { exec_s, munge_s, entropy_s, th_port_s, sim ? boothash_s : NULL, NULL };
 
     {   // who we are, for the process list (procs.c) and proc_info (launchd identifies its callers so)
         extern DWORD xnuwin_ppid(void);
         procs_announce(b, xnuwin_ppid(), mac, ac, av);
         if (exec_from) bsd_exec_ready(exec_from);
     }
+    app_services(mac);
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
     tmark("to dyld");
     { const char *s = strrchr(mac, '/'), *lan = getenv("XNUWIN_LAN"); apple_listener = listens(s ? s + 1 : mac) && !(lan && *lan == '1'); }

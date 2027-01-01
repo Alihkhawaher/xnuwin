@@ -8,7 +8,8 @@
 //     (self, kport, stack bottom, kevent list, upcall flags, nkevents)
 //   - when its work is done it calls WQOPS_THREAD_RETURN (or _KEVENT_ / _WORKLOOP_RETURN),
 //     which never returns: the thread goes back to the Windows stack, waits for the next
-//     unit of work, and enters start_wqthread again (WQ_FLAG_THREAD_REUSE)
+//     unit of work, and enters start_wqthread again (WQ_FLAG_THREAD_REUSE); one that waits for long ends
+//     ("idle threads")
 //   - the workq kqueue (kevent_qos with KEVENT_FLAG_WORKQ): its knotes that fire are
 //     delivered as a kevent list on a thread's stack, the event manager's (knotes with the
 //     event-manager priority) or a kevent thread's
@@ -188,7 +189,7 @@ swapblk *thread_attach(uint32_t thread_port);
 void swap_track_mac(swapblk *b);
 
 static SRWLOCK lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE idle_cv = CONDITION_VARIABLE_INIT, timer_cv = CONDITION_VARIABLE_INIT,
+static CONDITION_VARIABLE timer_cv = CONDITION_VARIABLE_INIT,
                           watch_cv = CONDITION_VARIABLE_INIT, sync_cv = CONDITION_VARIABLE_INIT;
 static int req[7], req_oc[7], req_co[7]; // requested threads per thread QoS (1..6): plain, overcommit, cooperative
 static int mgr_req, mgr_out, kev_out;    // event manager requested / running; a kevent thread running
@@ -267,6 +268,38 @@ static int pending_units(void) {
     return n;
 }
 
+// ---- idle threads ------------------------------------------------------------------------
+// A thread with nothing to do for WORKER_IDLE seconds ends, as XNU's do, unless it is the only idle one. What it kept for
+// itself goes with it: they never ended here, and the window server, drawing without a graphics card, has a renderer in
+// each thread that draws, with its own copy of the wallpaper (138 MB when that comes as a HEIC picture's YCbCr): 1.2 GB
+// with eight threads. Work goes to the thread that went idle last, so the ones that are not needed do grow old.
+// XNUWIN_WORKER_IDLE=<seconds>; 0: they never end.
+#define WORKER_IDLE 5
+typedef struct sleeper { struct sleeper *next; CONDITION_VARIABLE cv; } sleeper;
+static sleeper *sleepers;                // the last one first
+static void wake_one(void) {
+    sleeper *s = sleepers;
+    if (s) { sleepers = s->next; WakeConditionVariable(&s->cv); }
+}
+static int wait_for_work(unit *u, int may_end) {   // lock held; 0: none came, this thread is to end (and no longer counted)
+    static int secs = -1;
+    if (secs < 0) { const char *v = getenv("XNUWIN_WORKER_IDLE"); secs = v ? atoi(v) : WORKER_IDLE; }
+    ULONGLONG since = GetTickCount64(), most = (ULONGLONG)secs * 1000;
+    sleeper me;
+    InitializeConditionVariable(&me.cv);
+    idle++;
+    while ((*u = pick(1)).kind == W_NONE) {
+        ULONGLONG t = GetTickCount64() - since;
+        int old = secs > 0 && may_end && t >= most;
+        if (old && idle > 1) { idle--; nthreads--; return 0; }
+        me.next = sleepers; sleepers = &me;
+        SleepConditionVariableSRW(&me.cv, &lock, secs <= 0 || !may_end ? INFINITE : old ? 60000 : (DWORD)(most - t), 0);   // (old, but the only one: it looks again later)
+        for (sleeper **p = &sleepers; *p; p = &(*p)->next) if (*p == &me) { *p = me.next; break; }
+    }
+    idle--;
+    return 1;
+}
+
 static DWORD WINAPI wq_thread_main(LPVOID);
 static void kick(void) {                 // lock held: wake idle threads, or start new ones
     int n = pending_units();
@@ -275,7 +308,7 @@ static void kick(void) {                 // lock held: wake idle threads, or sta
     // (a workloop handing work to the next, a port message) made them fight for the lock and sleep again, ~6 ms
     // of CPU per hand-off (opendirectoryd: four threads at a quarter of a core each). A thread that takes a
     // unit kicks again for the rest.
-    for (int w = n < idle ? n : idle; w > 0; w--) WakeConditionVariable(&idle_cv);
+    for (int w = n < idle ? n : idle; w > 0; w--) wake_one();
     n -= idle + starting;
     while (n-- > 0 && nthreads < MAX_THREADS) {
         HANDLE h = place_thread(wq_thread_main, NULL);
@@ -402,10 +435,15 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         case EVFILT_WORKLOOP: e->fflags = k->kev.fflags; continue;   // the thread request: stays until deleted
         case EVFILT_PROC:                // what happened of what was asked for; an exit ends the knote
             e->fflags = k->pfired;
-            if (k->pfired & NOTE_EXIT) { e->flags |= EV_EOF | EV_ONESHOT; if (k->kev.fflags & NOTE_EXITSTATUS) e->data = k->pstatus; }
+            int gone = (k->pfired & NOTE_EXIT) != 0;
+            if (gone) {                                             // only the notes it asked for, as XNU: Xcode asks for NOTE_EXITSTATUS alone
+                e->flags |= EV_EOF | EV_ONESHOT;
+                if (!(k->kev.fflags & NOTE_EXIT)) e->fflags &= ~NOTE_EXIT;
+                if (k->kev.fflags & NOTE_EXITSTATUS) { e->fflags |= NOTE_EXITSTATUS; e->data = k->pstatus; }
+            }
             k->pfired = 0; k->active = 0; kn_upd(k);
             WakeAllConditionVariable(&watch_cv);
-            if (e->fflags & NOTE_EXIT) { knote_free(k); continue; }
+            if (gone) { knote_free(k); continue; }
             break;
         case EVFILT_MACHPORT: {
             int skip = 0;
@@ -694,11 +732,12 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
                 (unsigned long long)c->ident, c->flags, c->fflags, (unsigned long long)c->udata, (unsigned long long)(wl ? wl->id : 0),
                 k ? "existing" : "new", (unsigned long long)(k ? k->kev.udata : 0));
     }
-    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12)
+    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12), volumes that come and go (EVFILT_FS -9:
+    // libdispatch of the simulated phone takes a refusal for the program's fault, and its fileproviderd stopped)
     // XNUWIN_NO_EVFILT_PROC=1 (debugging): process events never fire either
     static int proc_off = -1;
     if (proc_off < 0) proc_off = getenv("XNUWIN_NO_EVFILT_PROC") != NULL;
-    int inert = c->filter == -14 || c->filter == -12 || (proc_off && c->filter == EVFILT_PROC);
+    int inert = c->filter == -14 || c->filter == -12 || c->filter == -9 || (proc_off && c->filter == EVFILT_PROC);
     if (c->filter != EVFILT_USER && c->filter != EVFILT_TIMER && c->filter != EVFILT_MACHPORT && c->filter != EVFILT_READ && c->filter != EVFILT_WRITE && c->filter != EVFILT_SOCK &&
         c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && c->filter != EVFILT_SIGNAL && c->filter != EVFILT_VNODE && !inert) {
         static unsigned char seen[32];
@@ -848,10 +887,10 @@ static void wq_run(void *arg) {
     AcquireSRWLockExclusive(&lock);
     if (!b->wq_used) starting--;
     unit u;
-    idle++;
-    while ((u = pick(1)).kind == W_NONE) SleepConditionVariableSRW(&idle_cv, &lock, INFINITE, 0);
-    idle--;
     int nev = 0;
+    // to end: libpthread is told so with -1 events (WORKQ_EXIT_THREAD_NKEVENT). It runs the thread's destructors
+    // and calls bsdthread_terminate, which frees the stack (kern.c)
+    if (!wait_for_work(&u, b->wq_used)) { u = (unit){ W_WORKER, THREAD_QOS_LEGACY, 0, NULL, 0 }; nev = -1; }
     // the kevent data area lies below the list; a workloop's id just below the list
     uint8_t *top = (uint8_t *)list - (u.kind == W_WORKLOOP ? 8 : 0);
     databuf d = { top - KEV_DATA, top, 1 };
@@ -898,7 +937,7 @@ static void wq_run(void *arg) {
     // the stack ends below the kevent list and the messages received into its data area
     uint64_t stop = u.kind == W_WORKER ? self : (uint64_t)d.hi;
     jumpregs r = { (stop & ~15ull) - 128, self, b->thread_port, b->wq_bottom,
-                   u.kind == W_WORKER ? 0 : (uint64_t)list, flags, (uint64_t)nev, preg.wqthread };
+                   u.kind == W_WORKER ? 0 : (uint64_t)list, flags, (uint64_t)(int64_t)nev, preg.wqthread };
     // The thread's pthread priority (TSD slot 4, _PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS), as _pthread_wqthread is
     // about to compute it from the flags. libpthread writes it to the TSD in memory (self->tsd[4] = pp), not
     // through %gs, and libdispatch reads it through %gs before any syscall has reloaded the TEB: a reused
@@ -937,9 +976,8 @@ static DWORD WINAPI wq_thread_main(LPVOID unused) {
         if (b->peb_copy) memcpy((void *)b->peb_copy, (void *)teb64()[SLOT_PEB], 0x800);
     }
     uint64_t psz = (preg.pthsize + 0xFFFull) & ~0xFFFull, size = GUARD + STACK_SIZE + psz;
-    uint8_t *base = place_alloc(NULL, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    uint8_t *base = stack_alloc(size, psz + 0x8000);
     if (!base) DIE("workqueue: cannot allocate a thread stack\n");
-    mem_track((uint64_t)base, size, MR_ANON);
     DWORD old;
     VirtualProtect(base, GUARD, PAGE_NOACCESS, &old);
     b->wq_bottom = (uint64_t)base + GUARD;

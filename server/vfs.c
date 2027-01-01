@@ -42,7 +42,7 @@ typedef struct {
     char point[1000];
     apfs *a;                           // an APFS image (the cryptex), or
     sysvol *sv;                        // the system volume (on /)
-    SRWLOCK lk;                        // apfs.c is single-threaded (its block cache)
+    SRWLOCK lk;                        // shared by all who read it (nothing in it changes); exclusive to unmount it
     char image[1024];                  // an APFS image's Windows path, and its size and last write: big files'
     uint64_t image_size, image_time;   // decoded copies are kept next to it (see vfs_file_section)
 } mnt;
@@ -98,11 +98,13 @@ void vfs_init(DWORD session) {
 
 int vfs_mounted(void) { return shared && shared->count > 0; }
 
-static mnt *mnt_get(uint64_t id) {     // the mount, locked; or NULL
+// The mount, locked shared; or NULL. It was exclusive: a hundred programs of a simulated iPhone waited for each other's lookups, and for
+// big files read whole (1,189 opens over 20 ms in one run, 32 of their 40 s for this lock).
+static mnt *mnt_get(uint64_t id) {
     mnt *m = NULL;
     AcquireSRWLockShared(&mnt_lk);
     for (int i = 0; i < XW_MAX_MOUNTS; i++) if (mnts[i].used && mnts[i].id == (int)id) { m = &mnts[i]; break; }
-    if (m) AcquireSRWLockExclusive(&m->lk);
+    if (m) AcquireSRWLockShared(&m->lk);
     ReleaseSRWLockShared(&mnt_lk);
     return m;
 }
@@ -218,14 +220,14 @@ static uint8_t *decmpfs_header(apfs *a, uint64_t ino, uint64_t *hl, uint32_t *ty
 static int file_contents(mnt *m, const apfs_inode *n, uint8_t *dst, uint64_t size) {
     if (!(n->bsd_flags & APFS_UF_COMPRESSED)) {
         int64_t got = apfs_stream_read(m->a, n->private_id, n->size, 0, dst, size);
-        ReleaseSRWLockExclusive(&m->lk);
+        ReleaseSRWLockShared(&m->lk);
         return got == (int64_t)size ? 0 : -1;
     }
     uint64_t hl, usize; uint32_t type;
     uint8_t *h = decmpfs_header(m->a, n->id, &hl, &type, &usize), *fork = NULL;
     uint64_t fl = 0;
     if (h && !(type & 1) && apfs_xattr(m->a, n->id, "com.apple.ResourceFork", &fork, &fl)) fork = NULL;
-    ReleaseSRWLockExclusive(&m->lk);
+    ReleaseSRWLockShared(&m->lk);
     int rc = -1;
     if (!h || usize != size) goto out;
     if (type & 1) {                                          // inline
@@ -326,7 +328,10 @@ static int lookup(mnt *m, const char *path, int follow, xw_vstat *st, char *redi
 
 // ---- file contents cache ------------------------------------------------------------------------
 typedef struct { int mid; uint64_t ino, size, used; HANDLE sec; } cfile;
-static cfile cache[256];
+#define NCACHE 1024                    // (an iPhone's programs open more than the 256 it was, mostly small ones)
+static cfile cache[NCACHE];
+static uint64_t ckey[NCACHE];          // the same, short: mount and inode
+#define CKEY(mid, ino) ((uint64_t)(mid) << 56 ^ (ino))
 static uint64_t cache_tick, cache_bytes;
 static SRWLOCK cache_lk = SRWLOCK_INIT;
 #define CACHE_MAX (6ull << 30)         // pagefile-backed; the shared cache alone is ~4.6 GB
@@ -335,28 +340,29 @@ static _Thread_local double stg[8]; static _Thread_local LONGLONG stg_t;   // st
 static void stage(int k) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); if (k >= 0) stg[k] += (double)(q.QuadPart - stg_t) * 1000 / (double)f.QuadPart; stg_t = q.QuadPart; }
 static HANDLE cache_get(int mid, uint64_t ino, uint64_t *size) {   // a new reference, or NULL
     HANDLE r = NULL;
-    AcquireSRWLockExclusive(&cache_lk);
-    for (int i = 0; i < 256; i++)
-        if (cache[i].sec && cache[i].mid == mid && cache[i].ino == ino) {
-            cache[i].used = ++cache_tick; *size = cache[i].size;
+    AcquireSRWLockShared(&cache_lk);
+    for (int i = 0; i < NCACHE; i++)
+        if (ckey[i] == CKEY(mid, ino) && cache[i].sec && cache[i].mid == mid && cache[i].ino == ino) {
+            InterlockedExchange64((volatile LONG64 *)&cache[i].used, InterlockedIncrement64((volatile LONG64 *)&cache_tick));
+            *size = cache[i].size;
             DuplicateHandle(GetCurrentProcess(), cache[i].sec, GetCurrentProcess(), &r, 0, FALSE, DUPLICATE_SAME_ACCESS);
             break;
         }
-    ReleaseSRWLockExclusive(&cache_lk);
+    ReleaseSRWLockShared(&cache_lk);
     return r;
 }
 static void cache_put(int mid, uint64_t ino, uint64_t size, HANDLE sec) {
     AcquireSRWLockExclusive(&cache_lk);
     for (;;) {                         // room: by count and by bytes (holders keep their own handles)
         int victim = -1, empty = -1;
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < NCACHE; i++) {
             if (!cache[i].sec) { if (empty < 0) empty = i; continue; }
             if (victim < 0 || cache[i].used < cache[victim].used) victim = i;
         }
         if (empty >= 0 && cache_bytes + size <= CACHE_MAX) {
             HANDLE d = NULL;
             DuplicateHandle(GetCurrentProcess(), sec, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS);
-            cache[empty] = (cfile){ mid, ino, size, ++cache_tick, d };
+            cache[empty] = (cfile){ mid, ino, size, ++cache_tick, d }; ckey[empty] = CKEY(mid, ino);
             cache_bytes += size;
             break;
         }
@@ -366,10 +372,33 @@ static void cache_put(int mid, uint64_t ino, uint64_t size, HANDLE sec) {
     }
     ReleaseSRWLockExclusive(&cache_lk);
 }
+// A disk image someone mounted (not macOS's own cryptexes): a program may hold thousands of its files at once, as the one that builds
+// the shared cache of Xcode's iPhone does (8 GB, all of it charged to the commit limit). Each file decoded goes into a temporary file
+// next to the image, open here until the image is unmounted, then deleted by Windows (also if this server ends). It must stay open:
+// a section alone does not keep the contents of a file that is deleted on closing.
+#define KEPT_MAX 16384
+static struct { int mid; uint64_t ino; HANDLE f; } *kept;
+static int nkept;
+static HANDLE kept_section(int mid, uint64_t ino) {
+    HANDLE r = NULL;
+    AcquireSRWLockShared(&cache_lk);
+    for (int i = 0; i < nkept && !r; i++) if (kept[i].ino == ino && kept[i].mid == mid) r = CreateFileMappingA(kept[i].f, NULL, PAGE_EXECUTE_READWRITE, 0, 0, NULL);
+    ReleaseSRWLockShared(&cache_lk);
+    return r;
+}
+static int kept_put(int mid, uint64_t ino, HANDLE f) {
+    int ok = 0;
+    AcquireSRWLockExclusive(&cache_lk);
+    if (!kept) kept = calloc(KEPT_MAX, sizeof *kept);
+    if (kept && nkept < KEPT_MAX) { kept[nkept].mid = mid; kept[nkept].ino = ino; kept[nkept++].f = f; ok = 1; }
+    ReleaseSRWLockExclusive(&cache_lk);
+    return ok;
+}
 static void cache_drop_mount(int mid) {
     AcquireSRWLockExclusive(&cache_lk);
-    for (int i = 0; i < 256; i++)
-        if (cache[i].sec && cache[i].mid == mid) { CloseHandle(cache[i].sec); cache_bytes -= cache[i].size; memset(&cache[i], 0, sizeof cache[i]); }
+    for (int i = 0; i < nkept; ) if (kept[i].mid == mid) { CloseHandle(kept[i].f); kept[i] = kept[--nkept]; } else i++;
+    for (int i = 0; i < NCACHE; i++)
+        if (cache[i].sec && cache[i].mid == mid) { ckey[i] = 0; CloseHandle(cache[i].sec); cache_bytes -= cache[i].size; memset(&cache[i], 0, sizeof cache[i]); }
     ReleaseSRWLockExclusive(&cache_lk);
 }
 
@@ -427,11 +456,13 @@ static int job_cb(void *ctx, const char *name, uint64_t id, int dtype) {
 }
 static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 static int is_job_file(mnt *m, uint64_t ino) {
+    static SRWLOCK once = SRWLOCK_INIT;
     if (!ondemand_active()) return 0;
+    AcquireSRWLockExclusive(&once);
     if (!jobs_found) {
         jobs_found = 1;
         uint64_t lib, d;
-        if (fs_lookup1(m, fs_root(m), "System", &lib) || fs_lookup1(m, lib, "Library", &lib)) return 0;
+        if (fs_lookup1(m, fs_root(m), "System", &lib) || fs_lookup1(m, lib, "Library", &lib)) { ReleaseSRWLockExclusive(&once); return 0; }
         if (!fs_lookup1(m, lib, "LaunchDaemons", &d)) fs_readdir(m, d, job_cb, NULL);
         if (!fs_lookup1(m, lib, "LaunchAgents", &d)) fs_readdir(m, d, job_cb, NULL);
         if (njobs) qsort(jobs, njobs, sizeof *jobs, cmp_u64);
@@ -439,6 +470,7 @@ static int is_job_file(mnt *m, uint64_t ino) {
         if (fs_lookup1(m, lib, "xpc", &xpc) || fs_lookup1(m, xpc, "launchd.plist", &jobcache)) jobcache = 0;
         LOG("services on demand: %d job files, launchd's cache %s\n", njobs, jobcache ? "found" : "not found");
     }
+    ReleaseSRWLockExclusive(&once);
     if (jobcache && ino == jobcache) return 1;
     return njobs && bsearch(&ino, jobs, njobs, sizeof *jobs, cmp_u64) != NULL;
 }
@@ -486,12 +518,48 @@ static HANDLE job_edit(int mid, uint64_t ino, HANDLE arch, uint64_t off, uint64_
 
 // A file's contents as a section (decoded once, then cached): a new handle, or NULL and *err.
 // Executable, so the shared region can map code from it.
+static HANDLE file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *offset, int *err);
 HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *offset, int *err) {
+    static struct { uint64_t mid, ino; } busy[64];           // being decoded now (mid 0: free)
+    static SRWLOCK lk = SRWLOCK_INIT;
+    static CONDITION_VARIABLE done = CONDITION_VARIABLE_INIT;
     *offset = 0;
     memset(stg, 0, sizeof stg); stage(-1);
     HANDLE sec = cache_get((int)mid, ino, size);
     stage(0);
     if (sec) return sec;
+    mnt *m = mnt_get(mid);
+    int image = m && m->a;
+    if (m) ReleaseSRWLockShared(&m->lk);
+    if (!image) return file_section(mid, ino, size, offset, err);      // the system volume: a range of its archive
+    int slot, waited = 0;
+    AcquireSRWLockExclusive(&lk);
+    for (;;) {
+        int same = 0;
+        slot = -1;
+        for (int i = 0; i < 64; i++) {
+            if (!busy[i].mid) { if (slot < 0) slot = i; }
+            else if (busy[i].mid == mid && busy[i].ino == ino) same = 1;
+        }
+        if (!same) break;
+        waited = 1;
+        SleepConditionVariableSRW(&done, &lk, INFINITE, 0);
+    }
+    if (slot >= 0) { busy[slot].mid = mid; busy[slot].ino = ino; }     // (64 at once: this one is not noted)
+    ReleaseSRWLockExclusive(&lk);
+    stage(1);
+    if (waited) sec = cache_get((int)mid, ino, size);
+    if (!sec) sec = file_section(mid, ino, size, offset, err);
+    if (slot >= 0) {
+        AcquireSRWLockExclusive(&lk);
+        busy[slot].mid = 0;
+        ReleaseSRWLockExclusive(&lk);
+        WakeAllConditionVariable(&done);
+    }
+    return sec;
+}
+static HANDLE file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *offset, int *err) {
+    HANDLE sec;
     mnt *m = mnt_get(mid);
     stage(1);
     if (!m) { *err = E_NOENT; return NULL; }
@@ -499,7 +567,7 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
         sec = sysvol_section(m->sv, ino, size, offset);
         int job = sec && is_job_file(m, ino);
         stage(2);
-        ReleaseSRWLockExclusive(&m->lk);                     // the archive never changes: copies are made unlocked
+        ReleaseSRWLockShared(&m->lk);                     // the archive never changes: copies are made unlocked
         if (job) {                                           // launchd's job file, edited (see ondemand.c)
             HANDLE c = job_edit(m->id, ino, sec, *offset, *size);
             if (c) { CloseHandle(sec); sec = c; *offset = 0; cache_put(m->id, ino, *size, sec); }
@@ -515,12 +583,13 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
         return sec;
     }
     apfs_inode n;
-    if (apfs_inode_get(m->a, ino, &n)) { ReleaseSRWLockExclusive(&m->lk); *err = E_NOENT; return NULL; }
+    if (apfs_inode_get(m->a, ino, &n)) { ReleaseSRWLockShared(&m->lk); *err = E_NOENT; return NULL; }
     xw_vstat st;
     vstat_of(m, &n, &st);
     *size = st.size;
     uint64_t cap = (st.size + 0xFFFF) & ~0xFFFFull;          // whole 64 KB granules: views may end on one
     if (!cap) cap = 0x10000;
+    if ((sec = kept_section(m->id, ino))) { int mid1 = m->id; ReleaseSRWLockShared(&m->lk); cache_put(mid1, ino, st.size, sec); return sec; }
     // A big file (the shared cache's: 5.6 GB) is decoded once into a file next to the image, and mapped from there:
     // in a page-file section it was all charged to Windows' commit limit, the moment the server started, every boot.
     // Copy-on-write, so the shared region's data views work on it as on the page-file sections. Small files stay
@@ -538,7 +607,7 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
         if (f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &fs) && (uint64_t)fs.QuadPart == cap &&
             (sec = CreateFileMappingA(f, NULL, PAGE_EXECUTE_WRITECOPY, 0, 0, NULL))) {   // decoded at an earlier start
             CloseHandle(f);
-            ReleaseSRWLockExclusive(&m->lk);
+            ReleaseSRWLockShared(&m->lk);
             cache_put(m->id, ino, st.size, sec);
             return sec;
         }
@@ -555,6 +624,20 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
         }
         if (file == INVALID_HANDLE_VALUE) LOG("inode %llu: cannot write %s (error %lu): decoded into memory\n", (unsigned long long)ino, tmp, GetLastError());
     }
+    int gone = 0;                            // a mounted disk image's: a temporary file (kept_section)
+    if (!fn[0] && cap >= (256u << 10) && m->image[0] && strcmp(m->point, "/") && strncmp(m->point, "/System/", 8) &&
+        !(GetEnvironmentVariableA("XNUWIN_FILE_CACHE", fc, sizeof fc) && fc[0] == '0')) {
+        static volatile LONG seq;
+        char dir[1100];
+        snprintf(dir, sizeof dir, "%s.cache", m->image);
+        CreateDirectoryA(dir, NULL);
+        snprintf(tmp, sizeof tmp, "%s\\%lu-%ld.part", dir, GetCurrentProcessId(), InterlockedIncrement(&seq));
+        file = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        LARGE_INTEGER c; c.QuadPart = (LONGLONG)cap;
+        if (file != INVALID_HANDLE_VALUE && (!SetFilePointerEx(file, c, NULL, FILE_BEGIN) || !SetEndOfFile(file))) { CloseHandle(file); file = INVALID_HANDLE_VALUE; }
+        gone = file != INVALID_HANDLE_VALUE;
+    }
     if (file == INVALID_HANDLE_VALUE) {      // in memory: charged to the commit limit (a line at every 256 MB)
         static volatile LONG64 mem_total;
         LONG64 was = InterlockedExchangeAdd64(&mem_total, (LONG64)cap);
@@ -563,7 +646,7 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
     sec = file != INVALID_HANDLE_VALUE ? CreateFileMappingA(file, NULL, PAGE_EXECUTE_READWRITE, 0, 0, NULL)
                                        : CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(cap >> 32), (DWORD)cap, NULL);
     uint8_t *v = sec ? MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
-    if (!v) { ReleaseSRWLockExclusive(&m->lk); if (sec) CloseHandle(sec); if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); DeleteFileA(tmp); } *err = E_NOMEM; return NULL; }
+    if (!v) { ReleaseSRWLockShared(&m->lk); if (sec) CloseHandle(sec); if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); DeleteFileA(tmp); } *err = E_NOMEM; return NULL; }
     int id = m->id;
     DWORD t0 = GetTickCount();
     int rc = file_contents(m, &n, v, st.size);              // releases m->lk
@@ -573,7 +656,9 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
         if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); DeleteFileA(tmp); }
         return NULL;
     }
-    if (file != INVALID_HANDLE_VALUE) {                      // the copy on disk, then a copy-on-write section of it
+    if (gone) {
+        if (!kept_put(id, ino, file)) { CloseHandle(sec); CloseHandle(file); *err = E_NOMEM; return NULL; }
+    } else if (file != INVALID_HANDLE_VALUE) {                 // the copy on disk, then a copy-on-write section of it
         CloseHandle(sec); CloseHandle(file);
         sec = NULL;
         if (MoveFileExA(tmp, fn, MOVEFILE_REPLACE_EXISTING)) {
@@ -585,6 +670,23 @@ HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *of
     if (GetTickCount() - t0 > 500) LOG("inode %llu: %llu bytes ready in %lu ms\n", (unsigned long long)n.id, (unsigned long long)st.size, GetTickCount() - t0);
     cache_put(id, ino, st.size, sec);
     return sec;
+}
+
+// The folder for what is kept of an image's files (~0: the first image that is mounted), and a number for this very image
+int vfs_cache_dir(uint64_t mid, char *dir, size_t n, uint64_t *stamp) {
+    char fc[8] = ""; int r = 0;
+    if (GetEnvironmentVariableA("XNUWIN_FILE_CACHE", fc, sizeof fc) && fc[0] == '0') return 0;
+    AcquireSRWLockShared(&mnt_lk);
+    for (int i = 0; i < XW_MAX_MOUNTS && !r; i++) {
+        mnt *m = &mnts[i];
+        if (!m->used || !m->a || !m->image[0] || (mid != ~0ull && (uint64_t)m->id != mid)) continue;
+        *stamp = m->image_time * 31 + m->image_size;
+        snprintf(dir, n, "%s.cache", m->image);
+        CreateDirectoryA(dir, NULL);
+        r = GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES;
+    }
+    ReleaseSRWLockShared(&mnt_lk);
+    return r;
 }
 
 // ---- mounting ---------------------------------------------------------------------------------
@@ -765,7 +867,7 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
         xw_vstat st;
         char redirect[1024];
         r->ret = lookup(m, path, (int)(q->a[1] & 1), &st, redirect, sizeof redirect);
-        ReleaseSRWLockExclusive(&m->lk);
+        ReleaseSRWLockShared(&m->lk);
         if (!r->ret) { *out = malloc(sizeof st); memcpy(*out, &st, sizeof st); *outlen = sizeof st; }
         else if (r->ret == XW_REDIRECT) { *outlen = (uint32_t)strlen(redirect) + 1; *out = malloc(*outlen); memcpy(*out, redirect, *outlen); }
         return;
@@ -775,7 +877,7 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
         if (!m) { r->ret = E_NOENT; return; }
         dirbuf d = { malloc(4096), 0, 4096, m };
         fs_readdir(m, q->a[1], dir_cb, &d);
-        ReleaseSRWLockExclusive(&m->lk);
+        ReleaseSRWLockShared(&m->lk);
         *out = d.buf; *outlen = d.len;
         return;
     }
@@ -784,7 +886,7 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
         if (!m) { r->ret = E_NOENT; return; }
         char t[1024];
         r->ret = link_target(m, q->a[1], t, sizeof t);
-        ReleaseSRWLockExclusive(&m->lk);
+        ReleaseSRWLockShared(&m->lk);
         if (!r->ret) { *outlen = (uint32_t)strlen(t); *out = malloc(*outlen + 1); memcpy(*out, t, *outlen + 1); }
         return;
     }
@@ -802,8 +904,8 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
         CloseHandle(sec);
         r->o[0] = (uint64_t)theirs; r->o[1] = size; r->o[2] = off;
         QueryPerformanceCounter(&c3); QueryPerformanceFrequency(&fq);
-        if (c3.QuadPart - c0.QuadPart > fq.QuadPart / 50) {   // over 20 ms
-            char pt[1024] = ""; mnt *m = mnt_get(q->a[0]); if (m) { inode_path(m, q->a[1], pt, sizeof pt); ReleaseSRWLockExclusive(&m->lk); }
+        if (c3.QuadPart - c0.QuadPart > fq.QuadPart / 20) {   // over 50 ms
+            char pt[1024] = ""; mnt *m = mnt_get(q->a[0]); if (m) { inode_path(m, q->a[1], pt, sizeof pt); ReleaseSRWLockShared(&m->lk); }
             LOG("slow open: [cache %.0f lock %.0f find %.0f | map %.0f edit %.0f unmap %.0f put %.0f | copy %.0f] section %lld ms, process %lld ms, handle %lld ms: %s (%llu bytes)\n", stg[0], stg[1], stg[2], stg[3], stg[4], stg[5], stg[6], stg[7], (c1.QuadPart - c0.QuadPart) * 1000 / fq.QuadPart,
                 (c2.QuadPart - c1.QuadPart) * 1000 / fq.QuadPart, (c3.QuadPart - c2.QuadPart) * 1000 / fq.QuadPart, pt, (unsigned long long)size);
         }
@@ -814,11 +916,11 @@ void vfs_request(DWORD client_pid, const xw_req *q, const uint8_t *payload, uint
         if (!m) { r->ret = E_NOENT; return; }
         char p[1024];
         r->ret = inode_path(m, q->a[1], p, sizeof p);
-        ReleaseSRWLockExclusive(&m->lk);
+        ReleaseSRWLockShared(&m->lk);
         if (!r->ret) { *outlen = (uint32_t)strlen(p) + 1; *out = malloc(*outlen); memcpy(*out, p, *outlen); }
         return;
     }
-    case OP_SR_MAP: case OP_SR_GET:
+    case OP_SR_MAP: case OP_SR_GET: case OP_SR_SIM:
         shreg_request(client_pid, q, payload, plen, r, out, outlen);
         return;
     }

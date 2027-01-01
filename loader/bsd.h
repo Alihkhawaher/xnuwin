@@ -20,6 +20,7 @@
 #define D_ERANGE 34
 #define D_ENOTSUP 45
 #define D_ENAMETOOLONG 63
+#define D_ENOTEMPTY 66
 #define D_ENOSYS 78
 
 #pragma pack(push, 4)
@@ -42,7 +43,7 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_FSEVENTS, FD_FSESTREAM: /dev/fsevents, and a stream of file changes cloned from it (fsevents.c): priv (h is NUL)
 // FD_ZERO, FD_RANDOM: /dev/zero, /dev/random and /dev/urandom (h is NUL)
 enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP,
-       FD_ZERO, FD_RANDOM, FD_FSESTREAM };
+       FD_ZERO, FD_RANDOM, FD_FSESTREAM, FD_ROUTE };     // FD_ROUTE: a routing socket (necp.c)
 #define MAX_FDS 2560                   // a multiple of 32 (select's sets)
 typedef struct vnode vnode;
 typedef struct {
@@ -137,6 +138,9 @@ const char *bsd_mac_abs(const char *p, char *out, size_t n);   // relative -> ab
 void bsd_win_path(const char *mac, char *out, size_t n);       // absolute macOS path -> Windows path
 const char *bsd_real_parent(const char *p, char *out, size_t n);   // p with its folder's system-volume links followed
 const char *bsd_root(void);
+// names Windows cannot have (":", ...), in place: as they are on NTFS, and as macOS has them (the new length)
+void bsd_names_win(char *s, size_t n);
+size_t bsd_names_mac(char *s);
 // One getattrlistbulk entry (attribute list al) into ent: its length, or 0 if it does not fit
 uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap, uint64_t opts);
 int bsd_attrs_supported(const uint32_t *al, uint64_t opts);
@@ -153,6 +157,7 @@ int32_t procs_of(int32_t pid, int session);   // that process's group (or sessio
 void procs_group(int what, uint32_t v);   // this process changed its group, session or terminal (OP_PROC_GROUP)
 
 // shreg.c: the shared region (dyld's shared cache)
+int shreg_sim_mmap(const char *win_path, uint64_t addr, uint64_t size);      // a mapping of a simulator's shared cache: 1, it is there
 int shreg_syscall(uint32_t n, const int64_t *a, int64_t *val, int *err);   // 1: handled
 int shreg_enabled(void);
 

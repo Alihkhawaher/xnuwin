@@ -58,6 +58,10 @@ typedef struct { char magic[8]; uint32_t nfiles, nsites; uint64_t sites_off, pat
 // header, then nfiles u32 counts (sites per cache file, in dyld's order), then the sites
 #define INJECT_CACHE_MAGIC "XNWCAC05"
 typedef struct { char magic[8]; uint8_t uuid[16]; uint32_t nfiles, nsites; } inject_cache_header;
+// ---- one big file's sites: <root>\.xnuwin\inject-files\<hash of its macOS path>.idx, written when it is first scanned ----
+// header, then the sites. size, mtime, ctime: the file as it was scanned; head: its image's first bytes (LC_UUID is there)
+#define INJECT_FILE_MAGIC "XNWFIL01"
+typedef struct { char magic[8]; uint64_t size, mtime, ctime, path, head; uint32_t nsites, pad; } inject_file_header;
 
 typedef struct {
     uint64_t path_off;     // the file's macOS path, from paths_off

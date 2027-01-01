@@ -36,6 +36,9 @@ static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; 
 static uint64_t u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 #define CACHE 2048
+#define NAMES 65536                    // folder entries looked up before, there or not; and inodes. The image never changes.
+#define INODES 32768
+typedef struct { uint64_t dir, id; char name[]; } name_t;       // id 0: not there
 struct apfs {
     HANDLE f;
     uint32_t bs;                       // block size
@@ -52,23 +55,32 @@ struct apfs {
     char volname[256];
     SRWLOCK lock;                      // the block cache
     struct { uint64_t blk; uint8_t *data; } cache[CACHE];
+    int by_hash;                       // a folder's entries are sorted by a hash of the name that we can work out (hash_check)
+    SRWLOCK nlock;                     // these two:
+    name_t *names[NAMES];
+    apfs_inode *inodes;                // INODES of them, by id; id 0: none
 };
+static void hash_check(apfs *a);
 
-static const uint8_t *block(apfs *a, uint64_t blk) {
+// A block of the image, copied into d (a->bs bytes of the caller's, on its stack: BUF), or NULL. A copy, so that the cache may use
+// its room again: it once handed out its own blocks and could never free one, 13 GB within minutes with an iPhone's volume mounted.
+#define BUF(a) ((uint8_t *)__builtin_alloca((a)->bs))
+static const uint8_t *block(apfs *a, uint64_t blk, uint8_t *d) {
     uint32_t slot = (uint32_t)(blk * 2654435761u) % CACHE;
-    AcquireSRWLockExclusive(&a->lock);
-    if (a->cache[slot].data && a->cache[slot].blk == blk) { const uint8_t *d = a->cache[slot].data; ReleaseSRWLockExclusive(&a->lock); return d; }
-    ReleaseSRWLockExclusive(&a->lock);
+    AcquireSRWLockShared(&a->lock);
+    int hit = a->cache[slot].data && a->cache[slot].blk == blk;
+    if (hit) memcpy(d, a->cache[slot].data, a->bs);
+    ReleaseSRWLockShared(&a->lock);
+    if (hit) return d;
     if (blk >= a->nblocks && a->nblocks) return NULL;
-    uint8_t *d = malloc(a->bs);
     OVERLAPPED o = { 0 };
     uint64_t at = blk * a->bs;
     o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
     DWORD got = 0;
-    if (!d || !ReadFile(a->f, d, a->bs, &got, &o) || got != a->bs) { free(d); return NULL; }
+    if (!ReadFile(a->f, d, a->bs, &got, &o) || got != a->bs) return NULL;
     AcquireSRWLockExclusive(&a->lock);
-    // the old block stays allocated (a caller may still read it): blocks are small and few
-    a->cache[slot].blk = blk; a->cache[slot].data = d;
+    if (!a->cache[slot].data) a->cache[slot].data = malloc(a->bs);
+    if (a->cache[slot].data) { a->cache[slot].blk = blk; memcpy(a->cache[slot].data, d, a->bs); }
     ReleaseSRWLockExclusive(&a->lock);
     return d;
 }
@@ -97,8 +109,9 @@ static int node_entry(apfs *a, const uint8_t *n, uint32_t i, uint32_t fk, uint32
 // container or volume omap: virtual oid -> block (newest version)
 static uint64_t omap_lookup(apfs *a, uint64_t tree, uint64_t oid) {
     uint64_t blk = tree;
+    uint8_t *buf = BUF(a);
     for (int depth = 0; depth < 16; depth++) {
-        const uint8_t *n = block(a, blk);
+        const uint8_t *n = block(a, blk, buf);
         if (!n) return 0;
         uint32_t nkeys = u32(n + 36);
         int leaf = (u16(n + 32) & BTNODE_LEAF) != 0;
@@ -124,8 +137,8 @@ static uint64_t omap_lookup(apfs *a, uint64_t tree, uint64_t oid) {
 typedef int (*cmpfn)(const entry *e, const void *target);
 typedef int (*visitfn)(void *ctx, const entry *e);
 static int bt_visit(apfs *a, uint64_t blk, int virt, uint32_t fk, uint32_t fv, cmpfn cmp, const void *target, visitfn cb, void *ctx, int depth) {
-    const uint8_t *n = block(a, blk);
-    if (!n || depth > 16) return 0;
+    const uint8_t *n = depth > 16 ? NULL : block(a, blk, BUF(a));
+    if (!n) return 0;
     uint32_t nkeys = u32(n + 36);
     int leaf = (u16(n + 32) & BTNODE_LEAF) != 0;
     for (uint32_t i = 0; i < nkeys; i++) {
@@ -175,7 +188,7 @@ apfs *apfs_open(const char *image_path, const char *volume, char *err, size_t er
     char lp[2048];                                 // a full path past MAX_PATH needs the \\?\ form
     if (image_path[0] && image_path[1] == ':' && image_path[2] == '\\' && strlen(image_path) < sizeof lp - 4)
         snprintf(lp, sizeof lp, "\\\\?\\%s", image_path), image_path = lp;
-    a->f = CreateFileA(image_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    a->f = CreateFileA(image_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (a->f == INVALID_HANDLE_VALUE) { snprintf(err, errlen, "cannot open %s", image_path); free(a); return NULL; }
     uint8_t first[4096];
     DWORD got = 0;
@@ -186,31 +199,33 @@ apfs *apfs_open(const char *image_path, const char *volume, char *err, size_t er
     a->nblocks = u64(first + 40);
     if (a->bs < 4096 || a->bs > 65536) { snprintf(err, errlen, "unexpected block size %u", a->bs); goto fail; }
     // the newest superblock in the checkpoint descriptor area (contiguous unless the top bit is set)
-    const uint8_t *sb = block(a, 0);
+    uint8_t *b1 = BUF(a), *b2 = BUF(a), *b3 = BUF(a);
+    const uint8_t *sb = block(a, 0, b1);
+    if (!sb) { snprintf(err, errlen, "cannot read it"); goto fail; }
     uint32_t desc_blocks = u32(first + 104);
     uint64_t desc_base = u64(first + 112), best_xid = u64(first + 16);
     if (!(desc_blocks & 0x80000000u))
         for (uint32_t i = 0; i < desc_blocks; i++) {
-            const uint8_t *b = block(a, desc_base + i);
+            const uint8_t *b = block(a, desc_base + i, b2);
             if (b && (u32(b + 24) & 0xFFFF) == 1 && !memcmp(b + 32, "NXSB", 4) && u64(b + 16) >= best_xid) {
-                best_xid = u64(b + 16); sb = b; a->sb_blk = desc_base + i;
+                best_xid = u64(b + 16); b2 = b1; b1 = (uint8_t *)b; sb = b; a->sb_blk = desc_base + i;
             }
         }
     a->sb_xid = best_xid; a->desc_base = desc_base; a->desc_blocks = desc_blocks;
-    const uint8_t *om = block(a, u64(sb + 160));            // nx_omap_oid (physical)
+    const uint8_t *om = block(a, u64(sb + 160), b2);            // nx_omap_oid (physical)
     if (!om) { snprintf(err, errlen, "no container object map"); goto fail; }
     a->nx_omap_tree = u64(om + 48);
     uint32_t maxfs = u32(sb + 180);
     for (uint32_t i = 0; i < maxfs && i < 100; i++) {
         uint64_t voi = u64(sb + 184 + 8 * i);
         if (!voi) continue;
-        const uint8_t *v = block(a, omap_lookup(a, a->nx_omap_tree, voi));
+        const uint8_t *v = block(a, omap_lookup(a, a->nx_omap_tree, voi), b2);
         if (!v || memcmp(v + 32, "APSB", 4)) continue;
         if (volume && *volume && strcmp((const char *)v + 704, volume)) continue;
         snprintf(a->volname, sizeof a->volname, "%s", (const char *)v + 704);
         a->incompat = u64(v + 56);
         a->vol_xid = u64(v + 16);
-        const uint8_t *vom = block(a, u64(v + 128));        // apfs_omap_oid (physical)
+        const uint8_t *vom = block(a, u64(v + 128), b3);        // apfs_omap_oid (physical)
         if (!vom) continue;
         a->vol_omap_tree = u64(vom + 48);
         uint32_t root_type = u32(v + 116);
@@ -225,6 +240,9 @@ apfs *apfs_open(const char *image_path, const char *volume, char *err, size_t er
             a->fext_tree = (ft & OBJ_PHYSICAL) ? fx : omap_lookup(a, a->vol_omap_tree, fx);
         }
         if (!a->root_tree) { snprintf(err, errlen, "volume %s: no file-system tree", a->volname); goto fail; }
+        InitializeSRWLock(&a->nlock);
+        a->inodes = calloc(INODES, sizeof *a->inodes);
+        hash_check(a);
         return a;
     }
     snprintf(err, errlen, volume && *volume ? "no volume named %s" : "no volume%s", volume ? volume : "");
@@ -239,7 +257,7 @@ void apfs_debug(apfs *a) {
     printf("container superblock: block %llu xid %llu (checkpoint area %llu +%u); volume xid %llu\n",
            (unsigned long long)a->sb_blk, (unsigned long long)a->sb_xid, (unsigned long long)a->desc_base, a->desc_blocks,
            (unsigned long long)a->vol_xid);
-    const uint8_t *n = block(a, a->root_tree);
+    const uint8_t *n = block(a, a->root_tree, BUF(a));
     printf("file-system tree: oid %llu at block %llu (%s), tree type 0x%x; extent tree %llu (type 0x%x); incompat 0x%llx%s; block size %u\n",
            (unsigned long long)a->root_oid, (unsigned long long)a->root_tree, a->root_virtual ? "virtual" : "physical",
            a->dbg_root_type, (unsigned long long)a->fext_tree, a->dbg_fext_type, (unsigned long long)a->incompat,
@@ -250,6 +268,8 @@ void apfs_close(apfs *a) {
     if (!a) return;
     CloseHandle(a->f);
     for (int i = 0; i < CACHE; i++) free(a->cache[i].data);
+    for (int i = 0; i < NAMES; i++) free(a->names[i]);
+    free(a->inodes);
     free(a);
 }
 const char *apfs_volume_name(apfs *a) { return a->volname; }
@@ -282,10 +302,19 @@ static int inode_cb(void *ctx, const entry *e) {
     return 1;
 }
 int apfs_inode_get(apfs *a, uint64_t id, apfs_inode *out) {
+    apfs_inode *kept = a->inodes && id ? &a->inodes[id * 0x9E3779B97F4A7C15ull >> 49] : NULL;   // (49: INODES is 2^15)
+    if (kept) {
+        AcquireSRWLockShared(&a->nlock);
+        int hit = kept->id == id;
+        if (hit) *out = *kept;
+        ReleaseSRWLockShared(&a->nlock);
+        if (hit) return 0;
+    }
     memset(out, 0, sizeof *out);
     inode_ctx c = { out, 0 };
     fs_visit(a, id, T_INODE, inode_cb, &c);
     out->id = id;
+    if (kept && c.found) { AcquireSRWLockExclusive(&a->nlock); *kept = *out; ReleaseSRWLockExclusive(&a->nlock); }
     return c.found ? 0 : -1;
 }
 
@@ -311,11 +340,80 @@ static int find_cb(void *ctx, const char *name, uint64_t id, int dtype) {
     if (f->ci ? !_stricmp(name, f->name) : !strcmp(name, f->name)) { f->id = id; f->found = 1; return 1; }
     return 0;
 }
-int apfs_dir_lookup(apfs *a, uint64_t dir, const char *name, uint64_t *id) {
+// Entries are sorted by (folder, type, hash of the name << 10 | its length). The hash: the low 22 bits of a CRC-32C, not inverted at
+// the end, over the name's characters as 32-bit numbers, in small letters if the volume ignores case. A name that is not plain ASCII
+// would have to be normalized first: 0, and it is searched for entry by entry (apfs_find).
+static int name_hash(apfs *a, const char *name, uint32_t *h) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (const uint8_t *p = (const uint8_t *)name; *p; p++) {
+        if (*p >= 0x80) return 0;
+        uint32_t ch = (a->incompat & INCOMPAT_CASE_INSENSITIVE) && *p >= 'A' && *p <= 'Z' ? *p + 32u : *p;
+        for (int i = 0; i < 4; i++, ch >>= 8) {
+            c ^= ch & 0xFF;
+            for (int b = 0; b < 8; b++) c = c >> 1 ^ (c & 1 ? 0x82F63B78u : 0);
+        }
+    }
+    *h = c & 0x3FFFFF;
+    return 1;
+}
+typedef struct { fskey k; uint32_t hash; } drkey;
+static int cmp_drec(const entry *e, const void *t) {
+    const drkey *d = t;
+    int c = cmp_fs(e, &d->k);
+    if (c) return c;
+    uint32_t h = e->kl >= 12 ? u32(e->k + 8) >> 10 : 0;
+    return h == d->hash ? 0 : h < d->hash ? -1 : 1;
+}
+// Is the hash of this volume's names the one above? Its first few hundred names say so, or it is not used.
+typedef struct { apfs *a; int n, bad; uint64_t dirs[16]; int nd; } check_ctx;
+static int check_cb(void *ctx, const entry *e) {
+    check_ctx *c = ctx;
+    uint32_t h;
+    if (e->kl < 12) { c->bad++; return 1; }
+    if (name_hash(c->a, (const char *)e->k + 12, &h)) { c->n++; if (h != u32(e->k + 8) >> 10) c->bad++; }
+    if ((u16(e->v + 16) & 0xF) == 4 && c->nd < 16) c->dirs[c->nd++] = u64(e->v);
+    return c->bad || c->n >= 400;
+}
+static void hash_check(apfs *a) {
+    if (!(a->incompat & (INCOMPAT_CASE_INSENSITIVE | INCOMPAT_NORM_INSENSITIVE))) return;      // names without a hash
+    check_ctx c = { a, 0, 0, { APFS_ROOT_INO }, 1 };
+    for (int i = 0; i < c.nd && !c.bad && c.n < 400; i++) fs_visit(a, c.dirs[i], T_DIR_REC, check_cb, &c);
+    a->by_hash = c.n && !c.bad;
+}
+int apfs_by_hash(apfs *a) { return a->by_hash; }
+// how: 0 as is best, 1 entry by entry (tests)
+int apfs_find(apfs *a, uint64_t dir, const char *name, uint64_t *id, int how) {
     find_ctx f = { name, 0, 0, (a->incompat & INCOMPAT_CASE_INSENSITIVE) != 0 };
-    apfs_readdir(a, dir, find_cb, &f);
+    drkey k = { { dir, T_DIR_REC }, 0 };
+    if (!how && a->by_hash && name_hash(a, name, &k.hash)) {
+        dir_ctx c = { a, find_cb, &f };
+        bt_visit(a, a->root_tree, a->root_virtual, 0, 0, cmp_drec, &k, drec_cb, &c, 0);
+    } else apfs_readdir(a, dir, find_cb, &f);
     if (f.found) *id = f.id;
     return f.found ? 0 : -1;
+}
+int apfs_dir_lookup(apfs *a, uint64_t dir, const char *name, uint64_t *id) {
+    uint64_t h = 1469598103934665603ull ^ dir * 0x9E3779B97F4A7C15ull;
+    size_t len = strlen(name);
+    for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)name[i]) * 1099511628211ull;
+    name_t **slot = &a->names[(h >> 20) % NAMES], *e;
+    uint64_t r = 0;
+    AcquireSRWLockShared(&a->nlock);
+    int hit = (e = *slot) && e->dir == dir && !strcmp(e->name, name);
+    if (hit) r = e->id;
+    ReleaseSRWLockShared(&a->nlock);
+    if (!hit) {
+        if (apfs_find(a, dir, name, &r, 0)) r = 0;
+        if ((e = malloc(sizeof *e + len + 1))) {
+            e->dir = dir; e->id = r; memcpy(e->name, name, len + 1);
+            AcquireSRWLockExclusive(&a->nlock);
+            name_t *old = *slot; *slot = e;
+            ReleaseSRWLockExclusive(&a->nlock);
+            free(old);
+        }
+    }
+    if (r) *id = r;
+    return r ? 0 : -1;
 }
 
 int apfs_path(apfs *a, const char *path, apfs_inode *out) {
@@ -336,18 +434,17 @@ int apfs_path(apfs *a, const char *path, apfs_inode *out) {
 }
 
 // ---- data -------------------------------------------------------------------------------
-typedef struct { uint64_t off, len; uint8_t *buf; uint64_t done_max; } read_ctx;
+typedef struct { uint64_t off, len; uint8_t *buf; uint64_t done_max; int bad; } read_ctx;
+// A file's data goes straight to the reader, each piece in one read: Windows' own cache has it, block()'s is for the trees.
 static int fill_extent(apfs *a, read_ctx *r, uint64_t logical, uint64_t len, uint64_t phys) {
     uint64_t lo = logical > r->off ? logical : r->off, hi = logical + len < r->off + r->len ? logical + len : r->off + r->len;
-    for (uint64_t p = lo; p < hi;) {               // block by block (cached reads)
-        uint64_t bi = (p - logical) / a->bs, bo = (p - logical) % a->bs;
-        uint64_t n = a->bs - bo < hi - p ? a->bs - bo : hi - p;
-        if (phys) {
-            const uint8_t *b = block(a, phys + bi);
-            if (!b) return -1;
-            memcpy(r->buf + (p - r->off), b + bo, n);
-        }                                          // phys 0: a hole (the buffer is zeroed)
-        p += n;
+    for (uint64_t p = lo; phys && p < hi;) {       // (phys 0: a hole, the buffer is zeroed)
+        uint64_t at = phys * a->bs + (p - logical);
+        DWORD n = hi - p > (16u << 20) ? 16u << 20 : (DWORD)(hi - p), got = 0;
+        OVERLAPPED o = { 0 };
+        o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
+        if (!ReadFile(a->f, r->buf + (p - r->off), n, &got, &o) || !got) { r->bad = 1; return -1; }
+        p += got;
     }
     if (hi > r->done_max) r->done_max = hi;
     return 0;
@@ -369,11 +466,11 @@ int64_t apfs_stream_read(apfs *a, uint64_t stream_id, uint64_t size, uint64_t of
     if (off >= size) return 0;
     if (len > size - off) len = size - off;
     memset(buf, 0, (size_t)len);
-    read_ctx r = { off, len, buf, off };
+    read_ctx r = { off, len, buf, off, 0 };
     ext_ctx c = { a, &r, stream_id };
     if (a->fext_tree) { fxkey k = { stream_id }; bt_visit(a, a->fext_tree, 0, 16, 16, cmp_fext, &k, fsext_cb, &c, 0); }
     else fs_visit(a, stream_id, T_FILE_EXTENT, fsext_cb, &c);
-    return (int64_t)len;
+    return r.bad ? -1 : (int64_t)len;
 }
 
 typedef struct { apfs *a; const char *name; uint8_t **data; uint64_t *len; int found; } xattr_ctx;

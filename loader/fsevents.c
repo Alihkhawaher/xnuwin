@@ -139,6 +139,7 @@ static void changed(fse *f, const change *c) {
     if (k <= 0) { if (base) { AcquireSRWLockExclusive(&f->l); f->dropped = 1; SetEvent(f->ready); ReleaseSRWLockExclusive(&f->l); } return; }   // too long to say
     path[pre + k] = 0;
     for (char *p = path + pre; *p; p++) if (*p == '\\') *p = '/';
+    bsd_names_mac(path + pre);
     if ((c->attrs & FILE_ATTRIBUTE_REPARSE_POINT) && c->tag == IO_REPARSE_TAG_SYMLINK) link = 1;
     int dir = !link && (c->attrs & FILE_ATTRIBUTE_DIRECTORY);
     uint32_t mode = link ? 0120755 : dir ? 040755 : 0100644;

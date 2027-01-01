@@ -3,6 +3,7 @@
 //   MR_ANON   mmap (dyld's mappings of every image), mach_vm_allocate, mach_vm_map
 //   MR_STACK  the macOS main-thread stack
 //   MR_CODE   loader-made code: the syscall trampolines
+//   MR_STACKFILE, MR_HEAPFILE  the lower part of a stack, malloc's 8 MB regions: views of a file (filemem.c)
 
 #include "xnuwin.h"
 #include "mem.h"
@@ -22,13 +23,15 @@ typedef PVOID (WINAPI *place_va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXT
 typedef PVOID (WINAPI *place_mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
 static place_va2_t place_va2;
 static place_mv3_t place_mv3;
+static BOOL (WINAPI *place_uv2)(HANDLE, PVOID, ULONG);
 static int place_have(void) {
     static volatile LONG got;                  // 1: there, 2: not
     if (!got) {
         HMODULE k = GetModuleHandleA("kernelbase.dll");
         place_va2 = (place_va2_t)(void *)GetProcAddress(k, "VirtualAlloc2");
         place_mv3 = (place_mv3_t)(void *)GetProcAddress(k, "MapViewOfFile3");
-        InterlockedExchange(&got, place_va2 && place_mv3 ? 1 : 2);
+        place_uv2 = (void *)GetProcAddress(k, "UnmapViewOfFile2");
+        InterlockedExchange(&got, place_va2 && place_mv3 && place_uv2 ? 1 : 2);
     }
     return got == 1;
 }
@@ -54,13 +57,33 @@ void *place_alloc_aligned(void *want, SIZE_T size, DWORD type, DWORD prot, uint6
 void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot) { return place_alloc_aligned(want, size, type, prot, 0); }
 // The whole private allocation [base, base+size) becomes a view of sec, in one step for everybody else. 1: done;
 // 0: not such memory (a fork child's, a stack), nothing changed; -1: refused, the memory is there again, but empty.
-int place_swap(uint64_t base, uint64_t size, HANDLE sec) {
-    if (!place_have() || !VirtualFree((void *)base, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return 0;
-    if (place_mv3(sec, GetCurrentProcess(), (void *)base, 0, (SIZE_T)size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) == (void *)base) return 1;
+int place_swap(uint64_t base, uint64_t size, HANDLE sec, uint64_t off, DWORD prot) {
+    if (!place_have() || (!filemem_hold(base, size) && !VirtualFree((void *)base, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))) return 0;
+    if (place_mv3(sec, GetCurrentProcess(), (void *)base, off, (SIZE_T)size, MEM_REPLACE_PLACEHOLDER, prot, NULL, 0) == (void *)base) return 1;
     DWORD e = GetLastError();
     place_va2(GetCurrentProcess(), (void *)base, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
     SetLastError(e);
     return -1;
+}
+uint64_t place_split_aligned(uint64_t size, uint64_t low, uint64_t align) {
+    MEM_ADDRESS_REQUIREMENTS req = { .Alignment = (SIZE_T)align };
+    MEM_EXTENDED_PARAMETER ep = { .Type = MemExtendedParameterAddressRequirements, .Pointer = &req };
+    if (!place_have()) return 0;
+    AcquireSRWLockShared(&place_lk);
+    uint8_t *at = place_va2(GetCurrentProcess(), NULL, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, align ? &ep : NULL, align ? 1 : 0);
+    if (at && low && !VirtualFree(at, (SIZE_T)low, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) { VirtualFree(at, 0, MEM_RELEASE); at = NULL; }
+    ReleaseSRWLockShared(&place_lk);
+    return (uint64_t)at;
+}
+int place_hold(uint64_t at, uint64_t size) {
+    return place_have() && place_va2(GetCurrentProcess(), (void *)at, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+}
+int place_view(uint64_t at, uint64_t size, HANDLE sec, uint64_t off) {
+    return place_mv3(sec, GetCurrentProcess(), (void *)at, off, (SIZE_T)size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) == (void *)at;
+}
+int place_unview(uint64_t at) { return place_uv2(GetCurrentProcess(), (void *)at, MEM_PRESERVE_PLACEHOLDER); }
+int place_fill(uint64_t at, uint64_t size) {
+    return place_va2(GetCurrentProcess(), (void *)at, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) != NULL;
 }
 HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg) {
     AcquireSRWLockShared(&place_lk);
@@ -206,10 +229,11 @@ void mem_commit_lazy(uint64_t below) {       // the regions smaller than this, w
 void mem_prepare(uint64_t addr, uint64_t len, int write) {
     extern void shreg_arm(uint64_t, uint64_t);
     extern int bsd_grow_fault(uint64_t);
+    extern void bsd_copy_arm(uint64_t, uint64_t);
     if (!len) return;
     mem_commit_range(addr, len);
     bsd_grow_fault(addr + len - 1);
-    if (write) shreg_arm(addr, len);
+    if (write) { shreg_arm(addr, len); bsd_copy_arm(addr, len); }
 }
 
 void mem_untrack(uint64_t addr) {
@@ -217,6 +241,27 @@ void mem_untrack(uint64_t addr) {
     for (int i = 0; i < nregs; i++)
         if (regs[i].addr == addr) { regs[i] = regs[--nregs]; break; }
     unlock();
+}
+
+// A thread's stack is freed in two parts, by the thread (the stack) and by the one that joins it (its pthread): each was only
+// decommitted, so the addresses and the place in regs stayed for ever, and after some 8000 threads the table was full: a fork
+// child had nothing of the memory made after that. All of a stack is committed from the start, so when none of it is, all
+// was freed. One at a time, and tracked first, then looked at: base may be a new thread's stack by now.
+void mem_stack_gone(uint64_t base) {
+    static SRWLOCK one = SRWLOCK_INIT;
+    MEMORY_BASIC_INFORMATION m;
+    int stack = 0;
+    AcquireSRWLockExclusive(&one);
+    lock();
+    for (int i = 0; i < nregs && !stack; i++) stack = regs[i].addr == base && regs[i].kind == MR_STACK;
+    unlock();
+    uint64_t a = base;
+    while (stack && VirtualQuery((void *)a, &m, sizeof m) && m.State != MEM_FREE && (uint64_t)m.AllocationBase == base) {
+        if (m.State != MEM_RESERVE) stack = 0;
+        a = (uint64_t)m.BaseAddress + m.RegionSize;
+    }
+    if (stack && a > base) { mem_untrack(base); VirtualFree((void *)base, 0, MEM_RELEASE); }
+    ReleaseSRWLockExclusive(&one);
 }
 
 // execve: the old image's memory (its mappings, allocations and main stack), once nothing runs on

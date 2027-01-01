@@ -552,7 +552,7 @@ static DWORD WINAPI watcher(LPVOID p) {
 // per thread, with their share of the samples, go to XNUWIN_WATCH_DIR's profile-<pid>.log (else stderr).
 // XNUWIN_WATCH_ONLY picks the processes, as for XNUWIN_WATCH.
 #define PROF_SLOTS 4096
-static struct { uint32_t port; char name[96]; uint32_t n; } prof_tab[PROF_SLOTS];
+static struct { uint32_t port; char name[96]; uint32_t n; } *prof_tab;   // made when it is needed: 0.4 MB of each process
 static DWORD WINAPI profiler(LPVOID p) {
     DWORD every = (DWORD)(uintptr_t)p;
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
@@ -564,6 +564,7 @@ static DWORD WINAPI profiler(LPVOID p) {
         HANDLE f = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) out = f;
     }
+    if (!(prof_tab = calloc(PROF_SLOTS, sizeof *prof_tab))) return 0;
     uint64_t samples = 0, idle = 0; DWORD last = GetTickCount();
     for (;;) {
         Sleep(every);
@@ -597,7 +598,7 @@ static DWORD WINAPI profiler(LPVOID p) {
                           prof_tab[best].port, prof_tab[best].name);
             prof_tab[best].n = 0;                          // taken: the table starts again for the next 5 s
         }
-        memset(prof_tab, 0, sizeof prof_tab);
+        memset(prof_tab, 0, sizeof *prof_tab * PROF_SLOTS);
         samples = idle = 0;
         DWORD w; WriteFile(out, buf, (DWORD)l, &w, NULL);
     }

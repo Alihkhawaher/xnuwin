@@ -5,6 +5,10 @@
 // x, y, width and height are in points, from the top left of the display (here 1 point = 1 framebuffer pixel).
 // The file is written whole and renamed into place, so a reader never sees half of it.
 //   xnuwin-winlist [file]          default /private/var/run/xnuwin-windows
+//   xnuwin-winlist --apps DIR FOLDER...    no list of windows: the apps in these folders, DIR/apps.txt, one a line:
+//                                  <number> TAB <path> TAB <name>, and each one's icon, DIR/<number>.ico (for Windows shortcuts)
+// It also does what xnuwin-display asks for in xnuwin-front, next to the list ("<window id> <pid> <counter>"): that window and its
+// app to the front, as a click on it would. (That takes the entitlement com.apple.private.skylight.unconditional-activation.)
 // It runs as a WindowServer client: start it once WindowServer is up.
 // Each app's icon, for its windows on the Windows side: the first time a pid shows up with a window, its program's
 // bundle (.../Foo.app/Contents/MacOS/Foo) is opened with CFBundle, its CFBundleIconFile (an .icns in
@@ -19,6 +23,7 @@ typedef struct { double x, y, w, h; } CGRect;
 int snprintf(char *, size_t, const char *, ...);
 size_t strlen(const char *);
 int strcmp(const char *, const char *);
+int strncmp(const char *, const char *, size_t);
 void *dlopen(const char *, int);
 void *dlsym(void *, const char *);
 long write(int, const void *, size_t);
@@ -69,8 +74,30 @@ static char icon_dir[1024];
 static void put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
 static void put32(unsigned char *p, unsigned v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
 
+// the icon macOS itself shows for an app, as an NSImage: for those that keep it in an asset catalogue (Calendar, System
+// Settings) or in a form ImageIO does not draw
+static CFTypeRef shown;
+static int no_shown;                                    // without the rest of macOS its icon service is not there, and all it gives is an empty frame
+static void *(*msg)(void *, void *, ...), *(*sel)(const char *);
+static CFTypeRef icon_shown(const char *app) {
+    static void *space; static void *(*cls)(const char *);
+    if (!space) {
+        dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 1);
+        msg = dlsym((void *)-2, "objc_msgSend"); sel = dlsym((void *)-2, "sel_registerName"); cls = dlsym((void *)-2, "objc_getClass");
+        if (!msg || !sel || !cls || !cls("NSWorkspace")) return 0;
+        msg(msg(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
+        space = msg(cls("NSWorkspace"), sel("sharedWorkspace"));
+    }
+    return space ? msg(space, sel("iconForFile:"), string_create(0, app, UTF8)) : 0;
+}
+
 // the image of the icon best for size s: the smallest at least that big, or else the biggest
 static CFTypeRef pick(CFTypeRef src, int s) {
+    if (shown) {
+        CGRect want = { 0, 0, s, s }; CFTypeRef (*retain)(CFTypeRef) = dlsym((void *)-2, "CFRetain");
+        CFTypeRef im = msg((void *)shown, sel("CGImageForProposedRect:context:hints:"), &want, (void *)0, (void *)0);
+        return im && retain ? retain(im) : 0;
+    }
     size_t n = source_count(src), best = (size_t)-1, bw = 0;
     for (size_t i = 0; i < n; i++) {
         CFTypeRef im = source_image(src, i, 0);
@@ -84,10 +111,11 @@ static CFTypeRef pick(CFTypeRef src, int s) {
 }
 
 // a .ico of the image at url (anything ImageIO reads: .icns, .png), with 32-bit BMP entries; its length, or 0
-static size_t make_ico(CFTypeRef url) {
-    CFTypeRef src = source_create(url, 0);
-    if (!src) return 0;
-    if (!source_count(src)) { cf_release(src); return 0; }
+static size_t make_ico(CFTypeRef url) {                 // url 0: of the NSImage in shown
+    CFTypeRef src = url ? source_create(url, 0) : 0;
+    if (url && !src) return 0;
+    if (url && !source_count(src)) { cf_release(src); return 0; }
+    unsigned any = 0;
     CFTypeRef cs = rgb_space();
     size_t o = 6 + 16 * NSIZES;
     put16(ico, 0); put16(ico + 2, 1); put16(ico + 4, NSIZES);
@@ -100,6 +128,7 @@ static size_t make_ico(CFTypeRef url) {
             if (ctx) { set_quality(ctx, 3); draw_image(ctx, (CGRect){ 0, 0, s, s }, im); cf_release(ctx); }
             cf_release(im);
         }
+        for (int i = 0; i < s * s; i++) any |= px[i] >> 24;
         unsigned mask_row = ((s + 31) / 32) * 4, len = 40 + s * s * 4 + mask_row * s;
         unsigned char *d = ico + 6 + 16 * k, *b = ico + o;
         d[0] = (unsigned char)(s == 256 ? 0 : s); d[1] = d[0]; d[2] = 0; d[3] = 0;
@@ -122,22 +151,12 @@ static size_t make_ico(CFTypeRef url) {
         o += len;
     }
     cf_release(cs);
-    cf_release(src);
-    return o;
+    if (src) cf_release(src);
+    return any ? o : 0;
 }
 
-// the icon of the app pid runs, as icon_dir/<pid>.ico, if it has one
-static void write_icon(int pid) {
-    char path[1024], b[1024];
-    snprintf(b, sizeof b, "%s/%d.ico", icon_dir, pid);
-    unlink_(b);                                         // not an earlier process's
-    int n = pidpath(pid, path, sizeof path);
-    if (n <= 0) return;
-    path[n < (int)sizeof path ? n : (int)sizeof path - 1] = 0;
-    int end = -1;                                       // the bundle: the path through ".app" before /Contents/MacOS/
-    for (int i = 0; path[i]; i++)
-        if (!__builtin_memcmp(path + i, ".app/Contents/MacOS/", 20)) end = i + 4;
-    if (end < 0) return;
+// the icon of the app bundle whose path is the first `end` bytes of path, as the file b, if it has one
+static void bundle_icon(char *path, int end, const char *b) {
     CFTypeRef burl = url_from_path(0, path, end, 1), bundle = burl ? bundle_create(0, burl) : 0, url = 0;
     if (burl) cf_release(burl);
     if (!bundle) return;
@@ -148,19 +167,211 @@ static void write_icon(int pid) {
         url = bundle_resource(bundle, name, 0, 0);      // "Foo.icns"
         if (!url) url = bundle_resource(bundle, name, k_icns, 0);   // "Foo"
     }
-    if (url) {
-        size_t len = make_ico(url);
-        cf_release(url);
-        snprintf(path, sizeof path, "%s.new", b);
-        int fd = len ? open_(path, 0x1 | 0x200 | 0x400, 0644) : -1;
+    {
+        size_t len = url ? make_ico(url) : 0;
+        if (url) cf_release(url);
+        if (!len && !no_shown) {
+            char app[1024]; snprintf(app, sizeof app, "%.*s", end, path);
+            if ((shown = icon_shown(app))) { len = make_ico(0); shown = 0; }
+        }
+        char tmp[1100];
+        snprintf(tmp, sizeof tmp, "%s.new", b);
+        int fd = len ? open_(tmp, 0x1 | 0x200 | 0x400, 0644) : -1;
         if (fd >= 0) {
             long w = write(fd, ico, len);
             close_(fd);
-            if (w == (long)len) rename_(path, b);
+            if (w == (long)len) rename_(tmp, b);
         }
     }
     cf_release(bundle);
 }
+
+// the icon of the app pid runs, as icon_dir/<pid>.ico
+static void write_icon(int pid) {
+    char path[1024], b[1024];
+    snprintf(b, sizeof b, "%s/%d.ico", icon_dir, pid);
+    unlink_(b);                                         // not an earlier process's
+    int n = pidpath(pid, path, sizeof path);
+    if (n <= 0) return;
+    path[n < (int)sizeof path ? n : (int)sizeof path - 1] = 0;
+    int end = -1;                                       // the bundle: the path through ".app" before /Contents/MacOS/
+    for (int i = 0; path[i]; i++)
+        if (!__builtin_memcmp(path + i, ".app/Contents/MacOS/", 20)) end = i + 4;
+    if (end >= 0) bundle_icon(path, end, b);
+}
+
+// ---- the apps in some folders, for the choice of shortcuts ----
+static int apps(int n, char **v) {
+    void *(*opendir_)(const char *) = dlsym((void *)-2, "opendir$INODE64"), *(*readdir_)(void *) = dlsym((void *)-2, "readdir$INODE64");
+    if (!opendir_ || !readdir_) { write(2, "xnuwin-winlist: no readdir\n", 27); return 1; }
+    char f[1024]; mkdir_(v[0], 0755);
+    snprintf(f, sizeof f, "%s/apps.new", v[0]);
+    int fd = open_(f, 0x1 | 0x200 | 0x400, 0644);
+    if (fd < 0) return 1;
+    for (int i = 1; i < n; i++) {
+        void *d = opendir_(v[i]); char *e;
+        while (d && (e = readdir_(d))) {
+            const char *name = e + 21;                  // struct dirent: ino, seekoff, reclen, namlen, type, name
+            size_t l = strlen(name);
+            if (l < 5 || name[0] == '.' || strcmp(name + l - 4, ".app")) continue;
+            char path[1024], b[1024], line[2300];
+            int end = snprintf(path, sizeof path, "%s/%s", v[i], name);
+            if (end >= (int)sizeof path) continue;
+            snprintf(b, sizeof b, "%s/%.*s.ico", v[0], (int)l - 4, name);     // (one that is there already stays if there is no new one)
+            bundle_icon(path, end, b);
+            int k = snprintf(line, sizeof line, "%s\t%.*s\n", path, (int)l - 4, name);
+            write(fd, line, (size_t)k);
+        }
+    }
+    close_(fd);
+    char to[1024]; snprintf(to, sizeof to, "%s/apps.txt", v[0]);
+    return rename_(f, to) ? 1 : 0;
+}
+
+// ---- xnuwin-front: a window and its app to the front, or closed ----
+// Window number, pid, a time, and 0, 1 (close), 3 (end the app), or 2 X Y: a click there; if it was on the window's minimize button, which does
+// nothing without the Dock, the line is written to xnuwin-min, and the display program minimizes the window in Windows. To raise one window of an app that is in front already, and to press a
+// window's close button, there is only the Accessibility interface: the app itself does it, as if clicked.
+static CFTypeRef *k_true;                               // kCFBooleanTrue
+static CFTypeRef (*ax_app)(int);
+static int (*ax_copy)(CFTypeRef, CFTypeRef, CFTypeRef *), (*ax_do)(CFTypeRef, CFTypeRef), (*ax_wait)(CFTypeRef, float), (*ax_id)(CFTypeRef, unsigned *);
+static int (*ax_value)(CFTypeRef, int, void *);
+static int ax_num(CFTypeRef e, const char *name, int type, double *v) {   // a point or a size of an element
+    CFTypeRef k = string_create(0, name, UTF8), x = 0; int r = ax_copy(e, k, &x); cf_release(k);
+    if (!r && x) { r = ax_value && ax_value(x, type, v) ? 0 : -3; cf_release(x); }
+    return r;
+}
+static int ax(int pid, unsigned wid, int shut, int px_, int py_) {
+    if (!ax_app || !ax_copy || !ax_do || !ax_wait || !ax_id) return -1;
+    static CFTypeRef k_windows, k_raise, k_close, k_press;
+    if (!k_windows) { k_windows = string_create(0, "AXWindows", UTF8); k_raise = string_create(0, "AXRaise", UTF8); k_close = string_create(0, "AXCloseButton", UTF8); k_press = string_create(0, "AXPress", UTF8); }
+    CFTypeRef app = ax_app(pid), all = 0, button = 0; int r = -1;
+    if (!app) return -1;
+    ax_wait(app, 1.5f);                                 // an app that hangs must not stop the list
+    r = ax_copy(app, k_windows, &all);
+    if (!r && all) {
+        r = -2;
+        for (CFIndex i = 0; i < array_count(all); i++) {
+            CFTypeRef w = array_get(all, i); unsigned id = 0;
+            if (ax_id(w, &id) || id != wid) continue;
+            ax_wait(w, 1.5f);
+            if (shut == 2) {
+                static CFTypeRef k_min; if (!k_min) k_min = string_create(0, "AXMinimizeButton", UTF8);
+                double at[2], sz[2];
+                if ((r = ax_copy(w, k_min, &button)) || !button) break;
+                ax_wait(button, 1.5f);
+                if (!(r = ax_num(button, "AXPosition", 1, at)) && !(r = ax_num(button, "AXSize", 2, sz)))
+                    r = px_ >= at[0] - 1 && px_ <= at[0] + sz[0] + 1 && py_ >= at[1] - 1 && py_ <= at[1] + sz[1] + 1 ? 0 : 1;
+                cf_release(button);
+            }
+            else if (!shut) r = ax_do(w, k_raise);
+            else if (!(r = ax_copy(w, k_close, &button)) && button) { ax_wait(button, 1.5f); r = ax_do(button, k_press); cf_release(button); }
+            break;
+        }
+        cf_release(all);
+    }
+    cf_release(app);
+    return r;
+}
+static int (*psn_for)(int, unsigned *), (*set_front)(const unsigned *, unsigned, unsigned), (*post_event)(const unsigned *, const unsigned char *);
+static void front(const char *file) {
+    static char last_ask[96];
+    char s[96];
+    ssize_t (*read_)(int, void *, size_t) = dlsym((void *)-2, "read");
+    int fd = open_(file, 0);
+    if (fd < 0) return;
+    ssize_t n = read_(fd, s, sizeof s - 1);
+    close_(fd);
+    if (n <= 0 || s[n - 1] != '\n') return;             // not written yet
+    s[n] = 0;
+    if (!strcmp(s, last_ask)) return;
+    for (int i = 0; i <= n; i++) last_ask[i] = s[i];
+    unsigned wid = 0, pid = 0; int i = 0;
+    while (s[i] >= '0' && s[i] <= '9') wid = wid * 10 + (unsigned)(s[i++] - '0');
+    if (s[i] == ' ') i++;
+    while (s[i] >= '0' && s[i] <= '9') pid = pid * 10 + (unsigned)(s[i++] - '0');
+    if (s[i] == ' ') i++;
+    while (s[i] >= '0' && s[i] <= '9') i++;
+    int shut = s[i] == ' ' ? s[i + 1] - '0' : 0, r3, at[2] = { 0, 0 };
+    if (shut == 3) {                                    // an app without a window: asked to end
+        int (*kill_)(int, int) = dlsym((void *)-2, "kill"); if (kill_ && pid > 1) kill_((int)pid, 15);
+        return;
+    }
+    if (shut == 2) {
+        i += 2;                                         // (the display program's own numbers)
+        for (int k = 0; k < 2; k++) { if (s[i] == ' ') i++; while (s[i] >= '0' && s[i] <= '9') at[k] = at[k] * 10 + (s[i++] - '0'); }
+        if (ax((int)pid, wid, 2, at[0], at[1])) return;
+        char to[1024]; snprintf(to, sizeof to, "%.*smin", (int)strlen(file) - 5, file);      // xnuwin-front -> xnuwin-min
+        int o = open_(to, 0x1 | 0x200 | 0x400, 0644);
+        if (o >= 0) { write(o, s, (size_t)n); close_(o); }
+        return;
+    }
+    unsigned psn[2] = { 0, 0 };
+    if (shut) {
+        r3 = ax((int)pid, wid, 1, 0, 0);
+        char l[96]; write(2, l, (size_t)snprintf(l, sizeof l, "xnuwin-winlist: window %u of %u closed: %d\n", wid, pid, r3));
+        return;
+    }
+    int r1 = pid && psn_for ? psn_for((int)pid, psn) : -1, r2 = !r1 && set_front ? set_front(psn, wid, 0x200) : -1;   // kSLPSUserGenerated
+    if (r1 || !post_event) return;
+    unsigned char e[0xF8] = { 0 };                      // and the app's key window: what WindowServer sends for a click on it
+    e[4] = 0xF8; e[0x3A] = 0x10;
+    for (int k = 0; k < 4; k++) e[0x3C + k] = (unsigned char)(wid >> (8 * k));
+    for (int k = 0x20; k < 0x30; k++) e[k] = 0xFF;
+    e[8] = 1; post_event(psn, e);
+    e[8] = 2; post_event(psn, e);
+    r3 = ax((int)pid, wid, 0, 0, 0);
+    char l[96]; write(2, l, (size_t)snprintf(l, sizeof l, "xnuwin-winlist: window %u of %u to the front: %d %d %d\n", wid, pid, r1, r2, r3));
+}
+
+// The app in front, if it has had no window so far (Preview without a document): one of the apps' folders' or the user's
+// programs, which says itself that it is in front
+static int (*pname)(int, char *, unsigned);
+static int menu_icon[32], nmenu;
+static int find_bare(void) {
+    static int (*all)(int *, int), pids[4096], other[2048], nother;       // other: programs that are no apps
+    static CFTypeRef k_front;
+    if (!all) { all = dlsym((void *)-2, "proc_listallpids"); k_front = string_create(0, "AXFrontmost", UTF8); }
+    int n = all && pidpath && ax_app && ax_copy ? all(pids, sizeof pids) : 0;
+    for (int i = 0; i < n && i < 4096; i++) {
+        int p = pids[i], k = 0; char f[4096];
+        while (k < nseen && seen[k] != p) k++;
+        if (k < nseen) continue;                        // has or had a window
+        for (k = 0; k < nother && other[k] != p; k++) {}
+        if (k < nother) continue;
+        int l = pidpath(p, f, sizeof f - 1), app = 0; f[l > 0 ? l : 0] = 0;
+        if (!strncmp(f, "/System/Applications/", 21) || !strncmp(f, "/Applications/", 14) || !strncmp(f, "/Users/", 7))
+            for (int c = 0; f[c]; c++) if (!strncmp(f + c, ".app/", 5)) { app = !strncmp(f + c, ".app/Contents/MacOS/", 20); break; }
+        if (!app) { if (l > 0 && nother < 2048) other[nother++] = p; continue; }
+        CFTypeRef a = ax_app(p), v = 0; if (!a) continue;
+        ax_wait(a, 1.0f);
+        int front = !ax_copy(a, k_front, &v) && v && v == *k_true; if (v) cf_release(v); cf_release(a);
+        if (front) return p;
+    }
+    return 0;
+}
+
+// --quit PID: an app that shows no window any more. 0: it has none, and was asked to end; 1: it has (hidden: shown again,
+// there is no Dock to do it; or not yet on the screen); 2: it does not answer
+static int quit(int pid) {
+    int (*set)(CFTypeRef, CFTypeRef, CFTypeRef) = 0, (*kill_)(int, int) = dlsym((void *)-2, "kill");
+    void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices", 1);
+    if (hi) set = dlsym(hi, "AXUIElementSetAttributeValue");
+    CFTypeRef app = ax_app ? ax_app(pid) : 0, all = 0; if (!app || !kill_) return 2;
+    ax_wait(app, 3.0f);
+    int r = ax_copy(app, string_create(0, "AXWindows", UTF8), &all);
+    if (r || !all) return kill_(pid, 0) ? 0 : 2;
+    if (array_count(all)) {
+        void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1); CFTypeRef *no = cf ? dlsym(cf, "kCFBooleanFalse") : 0;
+        if (set && no) set(app, string_create(0, "AXHidden", UTF8), *no);
+        return 1;
+    }
+    return kill_(pid, 15) ? 0 : 0;
+}
+
+// Apple's mark of a program that runs before the login, as loginwindow has: on a Mac that is set up, WindowServer's library lets no
+// other connect until then ("not permitted to connect to or launch Window Server before login").
+__attribute__((used, section("__CGPreLoginApp,__cgpreloginapp"))) static const char before_login[4] = "yes";
 
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/private/var/run/xnuwin-windows";
@@ -190,11 +401,28 @@ int main(int argc, char **argv) {
     bitmap_create = dlsym(cg, "CGBitmapContextCreate"); set_quality = dlsym(cg, "CGContextSetInterpolationQuality");
     draw_image = dlsym(cg, "CGContextDrawImage");
     int icons = source_create && source_count && source_image && pidpath && mkdir_ && unlink_ && url_from_path && bundle_create;
+    if (argc > 3 && (!strcmp(argv[1], "--apps") || !strcmp(argv[1], "--apps-only"))) {      // --apps-only: the rest of macOS is not running
+        no_shown = argv[1][6] != 0;
+        return icons ? apps(argc - 2, argv + 2) : 1;
+    }
+    void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices", 1);
+    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", 1);
+    if (hi) {
+        psn_for = dlsym(hi, "GetProcessForPID"); ax_app = dlsym(hi, "AXUIElementCreateApplication"); ax_copy = dlsym(hi, "AXUIElementCopyAttributeValue");
+        ax_do = dlsym(hi, "AXUIElementPerformAction"); ax_wait = dlsym(hi, "AXUIElementSetMessagingTimeout"); ax_id = dlsym(hi, "_AXUIElementGetWindow");
+        ax_value = dlsym(hi, "AXValueGetValue");
+    }
+    if (argc > 2 && !strcmp(argv[1], "--quit")) { int p = 0; for (const char *c = argv[2]; *c >= '0' && *c <= '9'; c++) p = p * 10 + (*c - '0'); return p ? quit(p) : 2; }
+    if (sl) { set_front = dlsym(sl, "SLPSSetFrontProcessWithOptions"); post_event = dlsym(sl, "SLPSPostEventRecordTo"); }
+    k_true = dlsym(cf, "kCFBooleanTrue"); pname = dlsym((void *)-2, "proc_name");
+    char ask[1024];
     {   // the icons' folder, next to the list
         size_t n = strlen(path);
         while (n && path[n - 1] != '/') n--;
         snprintf(icon_dir, sizeof icon_dir, "%.*sxnuwin-icons", (int)n, path);
         if (icons) mkdir_(icon_dir, 0755);
+        snprintf(ask, sizeof ask, "%.*sxnuwin-front", (int)n, path);
+        unlink_(ask);
     }
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s.new", path);
@@ -226,6 +454,16 @@ int main(int argc, char **argv) {
             o += (size_t)w;
         }
         if (arr) cf_release(arr);
+        static int bare, turn;                                 // in front without a window, only with menus: a line with layer -1
+        if (turn++ % 8 == 0) bare = find_bare();
+        if (bare) {
+            char name[128] = ""; int k = 0;
+            pname(bare, name, sizeof name);
+            while (k < nmenu && menu_icon[k] != bare) k++;
+            if (icons && k == nmenu && nmenu < 32) { menu_icon[nmenu++] = bare; write_icon(bare); }
+            int w = snprintf(cur + o, sizeof cur - o, "0 -1 0 0 0 0 %d %s\n", bare, name);
+            if (w > 0 && (size_t)w < sizeof cur - o) o += (size_t)w;
+        }
         if (strcmp(cur, last)) {
             int fd = open_(tmp, 0x1 | 0x200 | 0x400, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
             if (fd >= 0) {
@@ -235,6 +473,6 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i <= o; i++) last[i] = cur[i];
             }
         }
-        usleep_(50000);
+        for (int i = 0; i < 5; i++) { front(ask); usleep_(10000); }
     }
 }

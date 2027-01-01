@@ -1,5 +1,5 @@
 // The installation, step by step. Each step is skipped when its result is there already, so one that stopped goes on.
-use crate::{get, mac::{note, Mac}, win::*};
+use crate::{get, mac::{note, App, Kind, Mac}, win::*};
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::Compression::*;
@@ -7,7 +7,7 @@ use windows::Win32::Storage::Compression::*;
 static PAYLOAD: &[u8] = include_bytes!("../payload.bin");
 /// Free space needed: while it installs, and what it keeps
 pub const ROOM: u64 = 32_000_000_000;
-pub const KEEPS: u64 = 25_000_000_000;
+pub const KEEPS: u64 = 26_000_000_000;
 pub const STEPS: usize = 5;
 
 fn io(p: &Path) -> impl Fn(std::io::Error) -> String + '_ { move |e| format!("{} could not be written: {e}", p.display()) }
@@ -38,7 +38,7 @@ pub fn needs(dir: &Path) -> u64 {
     let size = |f: &str| fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0);
     ROOM - size(r"root\.setup\update.zip").min(9_000_000_000) - size(r"root\.system\system.aar").min(17_000_000_000)      // (update.zip has holes: only the needed 9 GB are in it)
 }
-pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(usize, &str, f64, String)) -> R<()> {
+pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, kind: Kind, scroll: bool, say: &dyn Fn(usize, &str, f64, String)) -> R<()> {
     fs::create_dir_all(dir).map_err(io(dir))?;
     let m = Mac::at(dir);
     let (root, out, logs) = (m.root(), m.out(), m.logs());
@@ -49,7 +49,8 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
     unpack(&dir.join("xnuwin"))?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != dir.join("Mac.exe") { copy(me, dir.join("Mac.exe"))?; }
-    let kept = root.join(".xnuwin"); fs::create_dir_all(&kept).map_err(io(&kept))?; fs::write(note(dir, "account.txt"), &m.user).map_err(io(&kept))?;
+    crate::links::drawer_close(); let drawer = dir.join(r"xnuwin\out\MacApps.exe"); copy(drawer.clone(), dir.join("Mac Apps.exe"))?; let _ = fs::remove_file(drawer);
+    let kept = root.join(".xnuwin"); fs::create_dir_all(&kept).map_err(io(&kept))?; fs::write(note(dir, "account.txt"), &m.user).map_err(io(&kept))?; crate::mac::keep_scroll(dir, scroll).map_err(io(&kept))?;
 
     let setup = out.join("xnuwin-setup.exe");
     let zip = work.join("update.zip");
@@ -72,7 +73,7 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
     // 1. from Apple
     let t = "Getting macOS from Apple";
     let parts = have(&sys) && have(&app) && have(&ramdisk) && have(&work.join("parts-done"));
-    let need_parts = !(have(&boot) && have(&os) && have(&ap));
+    let need_parts = !(have(&boot) && have(&os) && have(&ap));          // (.bootstrap stays: xnuwin-decmpd unpacks Apple's compressed files with its libraries)
     if !have(&vol) || (need_parts && !parts) { get::zip(&zip, from, url, &|f, s| say(1, t, f, s))?; }
 
     // 2. unpacked: the pieces for step 3, then the system volume, one archive of 17 GB; the zip is not needed after that
@@ -90,6 +91,8 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
         })?;
     }
     let _ = fs::remove_file(&zip);
+    // what no PC can use goes (a drive without such files keeps it)
+    { say(2, t, 0.98, "Without what only Apple's computers use".into()); match crate::slim::cut(&root.join(".system")) { Ok(n) => log(&format!("cut out of the system: {:.2} GB", n as f64 / 1e9)), Err(e) => log(&format!("nothing cut out of the system: {e}")) } }
 
     // 3. Apple's libraries, built by Apple's own tool on the small system
     let t = "Building Apple's libraries";
@@ -121,7 +124,7 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
     let home = root.join("Users").join(u); fs::create_dir_all(&home).map_err(io(&home))?;
     let (x, lib) = (dir.join("xnuwin"), root.join(r"Library\Xnuwin"));
     for f in [r"XnuwinHID.plugin\Contents\Info.plist", r"XnuwinHID.plugin\Contents\MacOS\XnuwinHID", "xnuwin-dnssd", "xnuwin-session", "xnuwin-mds", "XnuwinGL.dylib"] { copy(out.join(f), lib.join(f))?; }
-    for f in ["lean.sh", "configd-nonet.sh", "login-permit.sh", "desktop.sh", "desktop-agents.sh", "modes.rb", "wallpaper.plist"] { copy(x.join("session").join(f), lib.join(f))?; }
+    for f in ["lean.sh", "configd-nonet.sh", "login-permit.sh", "admin-user.sh", "xcode-parts.sh", "desktop.sh", "desktop-agents.sh", "modes.rb", "wallpaper.plist"] { copy(x.join("session").join(f), lib.join(f))?; }
     copy(x.join(r"helper\com.xnuwin.dnssd.plist"), root.join(r"System\Library\LaunchDaemons\com.xnuwin.dnssd.plist"))?;
     let hal = root.join(r"Library\Audio\Plug-Ins\HAL");
     for f in [r"XnuwinSound.driver\Contents\Info.plist", r"XnuwinSound.driver\Contents\MacOS\XnuwinSound"] { copy(out.join(f), hal.join(f))?; }
@@ -135,15 +138,18 @@ pub fn install(dir: &Path, from: Option<&Path>, url: Option<&str>, say: &dyn Fn(
     if m.done(true, "mds", &["/bin/sh", "-c", &format!("cat /Library/Xnuwin/xnuwin-mds > {mds} && chmod 755 {mds}")], 300) != Some(0) { if cancelled() { return Err("cancelled".into()); } return Err(format!("macOS does not run on this PC. What it said is in {}.", logs.display())); }
     // what the desktop needs, and Windows' time zone: all before the first start, so that it has to start only once
     let zone = crate::mac::zone();
-    for (i, (s, a)) in [("lean.sh", &["--desktop"][..]), ("configd-nonet.sh", &[]), ("login-permit.sh", &[]), ("desktop.sh", &["501", &zone, "offline"])].iter().enumerate() {
-        say(4, t, 0.5 + 0.12 * i as f64, "Services".into());
+    for (i, (s, a)) in [("lean.sh", &["--desktop"][..]), ("configd-nonet.sh", &[]), ("login-permit.sh", &[]), ("admin-user.sh", &[]), ("desktop.sh", &["501", &zone, "offline"])].iter().enumerate() {
+        say(4, t, 0.5 + 0.1 * i as f64, "Services".into());
         m.done(true, s.trim_end_matches(".sh"), &[&["/bin/sh", &format!("/Library/Xnuwin/{s}")[..]], *a].concat(), 300);
         if cancelled() { return Err("cancelled".into()); }
     }
     m.stop();
 
     // 5. the first start, which sets up the rest
-    m.start(&|f, s| say(5, "Starting your Mac for the first time", f, s))?;
+    let one = App::at("/System/Applications/Calculator.app");
+    m.start((kind == Kind::Apps).then_some(&one), &|f, s| say(5, "Starting your Mac for the first time", f, s))?;
+    if kind == Kind::Apps { say(5, "Starting your Mac for the first time", 0.99, "Its apps and their icons".into()); m.apps(true); for _ in 0..180 { if m.listed() || cancelled() { break; } nap(1000); } nap(3000); m.stop(); }
+    kind.keep(dir);
     fs::write(note(dir, "installed.txt"), env!("CARGO_PKG_VERSION")).map_err(io(dir))?;
     let _ = fs::remove_dir_all(&work);
     log("installed"); Ok(())

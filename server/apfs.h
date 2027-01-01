@@ -32,6 +32,9 @@ const char *apfs_volume_name(apfs *a);
 int apfs_inode_get(apfs *a, uint64_t id, apfs_inode *out);                  // 0, or -1
 // One path component in a directory: 0 and *id, or -1 (not there)
 int apfs_dir_lookup(apfs *a, uint64_t dir, const char *name, uint64_t *id);
+int apfs_find(apfs *a, uint64_t dir, const char *name, uint64_t *id, int how);   // the same, not remembered; how 1: entry by entry (tests)
+int apfs_by_hash(apfs *a);                                                   // whether names are found by their hash
+// All of these may be called by several threads at once (not apfs_close).
 // A '/'-separated path from the root (no symlinks followed): 0, or -1
 int apfs_path(apfs *a, const char *path, apfs_inode *out);
 // Each entry of a directory; cb returns nonzero to stop

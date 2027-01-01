@@ -20,8 +20,9 @@ typedef struct { uint8_t *mh; uint64_t entry; uint64_t base, span; } macho_map;
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
+extern HANDLE bsd_open_program(const char *);
 static uint8_t *read_file(const char *path, uint64_t *size) {
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE h = bsd_open_program(path);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     LARGE_INTEGER sz;
     GetFileSizeEx(h, &sz);
@@ -35,27 +36,56 @@ static uint8_t *read_file(const char *path, uint64_t *size) {
     return buf;
 }
 
+// [off, off + len) of a file on the disk; how much of it was there
+static uint64_t read_at(HANDLE h, uint64_t off, void *to, uint64_t len) {
+    uint64_t done = 0;
+    while (done < len) {
+        OVERLAPPED o = { 0 }; DWORD got = 0;
+        o.Offset = (DWORD)(off + done); o.OffsetHigh = (DWORD)((off + done) >> 32);
+        if (!ReadFile(h, (uint8_t *)to + done, len - done > 0x10000000 ? 0x10000000 : (DWORD)(len - done), &got, &o) || !got) break;
+        done += got;
+    }
+    return done;
+}
+
 // winpath: the file on NTFS; else name (its macOS path) in a mounted file system (the system volume)
 static int map_macho(const char *winpath, const char *name, uint32_t want_type, macho_map *out) {
-    uint64_t fsz = 0;
-    uint8_t *f = read_file(winpath, &fsz);
+    uint64_t fsz = 0, t0 = prof_now();
+    uint8_t *f = NULL;
     const uint8_t *whole = NULL;
+    uint64_t slice = 0;
+    // a big one (clang: 265 MB): only the Intel image's start, with the load commands; its segments are read where they belong
+    HANDLE big = bsd_open_program(winpath);
+    if (big != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz;
+        const uint64_t top = 1 << 20;
+        if (GetFileSizeEx(big, &sz) && (uint64_t)sz.QuadPart > 4 * top && (f = malloc((size_t)top))) {
+            uint64_t got = read_at(big, 0, f, top);
+            if (got == top && be32(f) == 0xCAFEBABE) {              // fat: from its x86_64 slice on
+                for (uint32_t i = 0, n = be32(f + 4); i < n && i < 32; i++) if (be32(f + 8 + 20 * i) == 0x01000007) { slice = be32(f + 8 + 20 * i + 8); break; }
+                got = slice ? read_at(big, slice, f, top) : 0;
+            }
+            if (got == top && *(uint32_t *)f == 0xFEEDFACF && *(uint32_t *)(f + 20) < top - 32) fsz = (uint64_t)sz.QuadPart;
+            else { free(f); f = NULL; slice = 0; }
+        }
+        if (!f) { CloseHandle(big); big = INVALID_HANDLE_VALUE; }
+    }
+    if (!f) f = read_file(winpath, &fsz);
     if (!f) {
         extern const uint8_t *vfs_slurp(const char *, uint64_t *);
         if ((whole = vfs_slurp(name, &fsz))) { f = malloc(fsz + 1); memcpy(f, whole, fsz); winpath = NULL; }
     }
     if (!f) { LOG("%s: cannot read %s\n", name, winpath ? winpath : name); return 0; }
-    uint64_t slice = 0;
-    if (fsz >= 8 && be32(f) == 0xCAFEBABE) {                    // fat: take the x86_64 slice
+    if (big == INVALID_HANDLE_VALUE && fsz >= 8 && be32(f) == 0xCAFEBABE) {                    // fat: take the x86_64 slice
         uint32_t n = be32(f + 4);
         slice = ~0ull;
         for (uint32_t i = 0; i < n && 8 + 20ull * (i + 1) <= fsz; i++)
             if (be32(f + 8 + 20 * i) == 0x01000007) slice = be32(f + 8 + 20 * i + 8);
         if (slice == ~0ull) { LOG("%s: no x86_64 slice\n", name); free(f); return 0; }
     }
-    uint8_t *h = f + slice;
+    uint8_t *h = big == INVALID_HANDLE_VALUE ? f + slice : f;
     if (slice + 32 > fsz || *(uint32_t *)h != 0xFEEDFACF || *(uint32_t *)(h + 4) != 0x01000007 || *(uint32_t *)(h + 12) != want_type) {
-        LOG("%s: not an x86_64 Mach-O of type %u\n", name, want_type); free(f); return 0;
+        LOG("%s: not an x86_64 Mach-O of type %u\n", name, want_type); free(f); if (big != INVALID_HANDLE_VALUE) CloseHandle(big); return 0;
     }
     uint32_t ncmds = *(uint32_t *)(h + 16);
     uint64_t lo = ~0ull, hi = 0, text_vm = 0, text_fs = 0, rip = 0;
@@ -85,8 +115,12 @@ static int map_macho(const char *winpath, const char *name, uint32_t want_type, 
         if (*(uint32_t *)lc != 0x19) continue;
         uint64_t vm = *(uint64_t *)(lc + 24), vs = *(uint64_t *)(lc + 32), fo = *(uint64_t *)(lc + 40), fs = *(uint64_t *)(lc + 48);
         if (!vs || !*(uint32_t *)(lc + 56)) continue;
-        if (fs) memcpy((void *)(vm + slide), h + fo, fs > fsz - slice - fo ? fsz - slice - fo : fs);
+        if (!fs || fo > fsz - slice) continue;
+        if (fs > fsz - slice - fo) fs = fsz - slice - fo;
+        if (big == INVALID_HANDLE_VALUE) memcpy((void *)(vm + slide), h + fo, fs);
+        else if (read_at(big, slice + fo, (void *)(vm + slide), fs) != fs) DIE("%s: cannot read it\n", name);
     }
+    if (big != INVALID_HANDLE_VALUE) CloseHandle(big);
     uint8_t *mh = (uint8_t *)(text_vm + slide);
     inject_mapping(name, winpath, winpath ? NULL : f, winpath ? 0 : fsz, slice, mh, text_fs);   // __TEXT: the file's [slice, slice + text_fs)
     lc = h + 32;
@@ -104,7 +138,8 @@ static int map_macho(const char *winpath, const char *name, uint32_t want_type, 
     out->mh = mh;
     out->entry = rip ? rip + slide : 0;
     out->base = (uint64_t)a; out->span = span;
-    VLOG("mapped %s at %p (slide 0x%llx)\n", name, (void *)mh, (unsigned long long)slide);
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    VLOG("mapped %s at %p (slide 0x%llx) in %llu ms\n", name, (void *)mh, (unsigned long long)slide, (unsigned long long)((prof_now() - t0) * 1000 / (uint64_t)fq.QuadPart));
     free(f);
     return 1;
 }
@@ -129,6 +164,28 @@ static int wants_gl(const uint8_t *mh, const char *root, const char *exe_mac) {
     return 0;
 }
 
+// XNU notes where dyld's list of images is as it loads dyld (its __all_image_info section): task_info(TASK_DYLD_INFO) says it from the
+// start (kern.c). macOS's own dyld tells it again later, but in a simulated iPhone's program it does not, and what asks there
+// got KERN_INVALID_ARGUMENT: libpas (WebKit's allocator) stops the program for that.
+static void note_image_infos(const uint8_t *mh) {
+    extern uint64_t xnuwin_dyld_info_addr, xnuwin_dyld_info_size;
+    uint64_t text = 0, at = 0, size = 0;
+    const uint8_t *lc = mh + 32;
+    for (uint32_t i = 0; i < *(const uint32_t *)(mh + 16); lc += *(const uint32_t *)(lc + 4), i++) {
+        if (*(const uint32_t *)lc != 0x19) continue;                // LC_SEGMENT_64
+        if (!strncmp((const char *)lc + 8, "__TEXT", 16)) text = *(const uint64_t *)(lc + 24);
+        if (strncmp((const char *)lc + 8, "__DATA", 6)) continue;
+        for (uint32_t k = 0; k < *(const uint32_t *)(lc + 64); k++) {
+            const uint8_t *sc = lc + 72 + 80 * k;
+            if (!strncmp((const char *)sc, "__all_image_info", 16)) { at = *(const uint64_t *)(sc + 32); size = *(const uint64_t *)(sc + 40); }
+        }
+    }
+    if (at) { xnuwin_dyld_info_addr = (uint64_t)mh + (at - text); xnuwin_dyld_info_size = size; }
+    else VLOG("dyld has no __all_image_info section\n");
+}
+
+int xnuwin_dyld_env;                                                // the program, not macOS's own, has an LC_DYLD_ENVIRONMENT (kern.c)
+
 void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const char *exe_mac,
                       int argc, char **argv, char **envp, char **apple) {
     macho_map m, d;
@@ -136,11 +193,17 @@ void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const c
     snprintf(dyld_path, sizeof dyld_path, "%s\\usr\\lib\\dyld", root);
     if (!map_macho(exe_win, exe_mac, 2 /* MH_EXECUTE */, &m)) DIE("cannot map %s\n", exe_win);
     if (!map_macho(dyld_path, "/usr/lib/dyld", 7 /* MH_DYLINKER */, &d) || !d.entry) DIE("cannot map %s\n", dyld_path);
+    note_image_infos(d.mh);
+
+    static const char *const own_dirs[] = { "/System/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/bin/", "/sbin/" };
+    int own_program = 0;
+    for (size_t i = 0; i < sizeof own_dirs / sizeof *own_dirs; i++) own_program |= !strncmp(exe_mac, own_dirs[i], strlen(own_dirs[i]));
+    const uint8_t *elc = m.mh + 32;
+    for (uint32_t i = 0; !own_program && i < *(const uint32_t *)(m.mh + 16); elc += *(const uint32_t *)(elc + 4), i++) xnuwin_dyld_env |= *(const uint32_t *)elc == 0x27;
 
     const uint64_t ssz = 8ull << 20;
-    uint8_t *stk = VirtualAlloc(NULL, ssz, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    uint8_t *stk = stack_alloc(ssz, 512 << 10);
     if (!stk) DIE("cannot allocate the macOS main stack\n");
-    mem_track((uint64_t)stk, ssz, MR_STACK);
     xnuwin_stack_lo = (uint64_t)stk; xnuwin_stack_hi = (uint64_t)stk + ssz;
 
     // strings at the top, the pointer block below them (as XNU's exec_copyout_strings)
@@ -148,20 +211,23 @@ void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const c
     // reserves 512 MB at 0x600000000000 that XNU backs page by page, but Windows commits
     // all of it, so each process would cost 512 MB of the commit limit (launchd's ~80 daemons:
     // more than the paging file holds)
-    int ne = 0, na = 0, nano = 0, ins = 0;
+    int ne = 0, na = 0, nano = 0, ins = 0;   // ins: 1 + where DYLD_INSERT_LIBRARIES is
     // XNUWIN_INSERT=library: as DYLD_INSERT_LIBRARIES, which launchd drops from what it starts (test/sh/objspy.c in Finder)
     char *own = NULL;
     for (; envp[ne]; ne++) {
-        nano |= !strncmp(envp[ne], "MallocNanoZone=", 15); ins |= !strncmp(envp[ne], "DYLD_INSERT_LIBRARIES=", 22);
+        nano |= !strncmp(envp[ne], "MallocNanoZone=", 15); if (!strncmp(envp[ne], "DYLD_INSERT_LIBRARIES=", 22)) ins = ne + 1;
         if (!strncmp(envp[ne], "XNUWIN_INSERT=", 14)) own = envp[ne] + 14;
     }
-    int gl = !ins && !own && wants_gl(m.mh, root, exe_mac);
+    int gl = !own && !(ins && strstr(envp[ins - 1], XNUWIN_GL)) && wants_gl(m.mh, root, exe_mac);
     while (apple[na]) na++;
     if (!nano || gl || (own && !ins)) {
         char **e2 = _alloca(sizeof(char *) * (size_t)(ne + 3));
         memcpy(e2, envp, sizeof(char *) * (size_t)ne);
         if (!nano) e2[ne++] = "MallocNanoZone=0";
-        if (gl) e2[ne++] = "DYLD_INSERT_LIBRARIES=" XNUWIN_GL;      // which takes it out again, for the programs this one starts
+        if (gl && ins) {                                            // beside the program's own: Xcode's, in each app it runs (their output to its console)
+            char *v = _alloca(strlen(envp[ins - 1]) + sizeof XNUWIN_GL + 1);
+            sprintf(v, "DYLD_INSERT_LIBRARIES=" XNUWIN_GL ":%s", envp[ins - 1] + 22); e2[ins - 1] = v;
+        } else if (gl) e2[ne++] = "DYLD_INSERT_LIBRARIES=" XNUWIN_GL;   // which takes it out again, for the programs this one starts
         if (own && !ins) { char *v = _alloca(strlen(own) + 23); sprintf(v, "DYLD_INSERT_LIBRARIES=%s", own); e2[ne++] = v; }
         e2[ne] = NULL;
         envp = e2;

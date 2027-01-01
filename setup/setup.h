@@ -32,4 +32,6 @@ int tar_wait(HANDLE proc);
 // commands
 int dmg_extract(const WCHAR *dmg, const char *suffix, const WCHAR *out);          // hfs.c
 int system_extract(const WCHAR *zip, const WCHAR *root, const WCHAR *tmp);        // payload.c
+int dmg_apps(const char *temp, const char *in);                                                    // dmg.c
+int pbzx_out(uint64_t off, uint64_t len);                                          // payload.c
 int apfs_extract(const char *image, const WCHAR *root);                            // xnuwin-setup.c

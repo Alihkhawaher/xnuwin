@@ -16,6 +16,7 @@ docker run --rm -v "${PWD}:/src" -w /src mstorsjo/llvm-mingw:latest sh build.sh
 - `out/xnuwin-decmpd`: a macOS program the server runs to decode compressed files with Apple's libcompression (see "Mounted file systems")
 - `out/xnuwin-prep.exe`: prepares a macOS root once, ahead of time (see "Injection")
 - `out/xnuwin-setup.exe`: the native steps of `tools/install-macos.ps1` (see "Installing macOS")
+- `Mac Apps.exe` (`installer/src/drawer.rs`): the apps, without a desktop. It installs an app dropped on it (`installer/src/unpack.rs`): `.zip` and `.app` by itself; `.xip` after Apple's signature and checksum, unpacked by `xnuwin-setup pbzx`; `.dmg` by `xnuwin-setup dmgapps` (`setup/dmg.c`: UDIF with zlib, bzip2 (`setup/bunzip.c`), LZFSE (`setup/lzfse.c`) or xz; HFS+ or APFS). Files go to `.xnuwin\incoming` in the root and are renamed into `Applications` at the end. For Xcode, `session/xcode-parts.sh` adds the four packages it would install at its first launch. Apple's agreement is shown, and accepted only by the user's own click
 - `out/hello`, `out/mach`, `out/ipc`, `out/bench`, `out/sidt`, `out/psynch`: test programs
 - `out/rawpatch`: a macOS tool that calls Apple's RawImagePatch for `tools/dev/make-cryptex.ps1`
 - `out/apfs-tool.exe`: the server's APFS reader on its own, for trying it on an image
@@ -210,6 +211,7 @@ The swap's edge cases:
   - It inherits the fd table, then resumes in the stub with `rax=0, rdx=1`.
 - **execve** starts a fresh `xnuwin.exe` for the new image and waits for it. The parent keeps a process for `wait4`, as Cygwin does. The new image keeps the macOS pid, parent, process group, signal mask and ignored signals (`--sig`), and takes over the signal mailbox. xnuwin-server puts that pid in the task's audit token, which libxpc checks against `getpid()`.
 - **Symlinks** are the archive's own in the system volume, and NTFS symlinks in the data volume, with the macOS targets: Windows follows them anywhere in a path, and `lstat`, `readlink` and directory listings show them as links. An absolute target inside the root reads back as a macOS path. Older roots use sidecar files, `<path>.xnuwin-link`, followed in the last path component only.
+- **Names Windows can't have:** `:`, `*`, `?`, `"`, `<`, `>`, `|`, control characters, and a dot or space at a name's end are kept on NTFS as U+F000 + the character, as Cygwin and WSL do (`bsd_names_win`, `bsd_names_mac` in `loader/bsd.c`). Mac programs see the real name everywhere: paths, listings, links, `getcwd`, file events. Test: `test/sh/names.sh`.
 - **`#!` scripts** run as XNU's exec runs them: the interpreter, with the script's path.
 - **Per-thread syscall state** lives in the swap block, never in `__thread` variables. MinGW's TLS goes through TEB+0x58, which holds a macOS TSD slot while macOS code runs.
 
@@ -276,6 +278,7 @@ The cache is 4.6 GB: a main file of 870 MB and six sub-caches. From `0x7FF800000
   - The registry holds the root, a platform device (model `iMac20,1`, a real Intel Mac, so that per-model lookups such as its icon find something), IOResources and the root's disk (`IOMedia`, BSD name `disk1s1`).
   - User clients: `io_service_open_extended` makes a connection port; `io_connect_method` calls its methods by selector (scalars and a structure in and out), and `io_connect_map_memory_into_task` maps its shared memory (the loader asks xnuwin-server for the section and maps it, `OP_IOCONNECT_MAP`). IOHIDSystem's server connection (type 0) has its 13 methods and its event memory (EvGlobals, laid out by compiling Apple's IOHIDFamily headers); its parameter connection (type 1) accepts everything. Other services can't be opened yet. Events are not delivered yet.
   - The registry also holds IOHIDSystem (under IOResources) and the Data volume's disk (`disk1s2`).
+  - The disks hang under one storage device (`IOBlockStorageDevice`, with an icon), as diskarbitrationd wants it. `/` and the Data volume are `AppleAPFSVolume` entries with their APFS role and called as the volumes are ("Macintosh HD", "Data"): `apfs.util` gives that name, and diskarbitrationd links `/Volumes/Macintosh HD` to `/`. `test/sh/diskinfo.c` checks it.
 - Bootstrap (launchd-lite): `bootstrap_register` and `bootstrap_look_up`.
 - Process death destroys the IPC space; senders then get `MACH_SEND_INVALID_DEST`.
 - A send-once right destroyed unused (the process died, the message carrying it was destroyed, or it was deallocated) sends `MACH_NOTIFY_SEND_ONCE` to its port, as XNU does. A message destroyed unreceived destroys the receive rights it carries.
@@ -289,7 +292,8 @@ The cache is 4.6 GB: a main file of 870 MB and six sub-caches. From `0x7FF800000
 - **Threads:** `bsdthread_register` reports the workqueue, kevent delivery and workloops. libdispatch asks for threads by QoS (`workq_kernreturn(WQOPS_QUEUE_REQTHREADS)`).
   - A workqueue thread is a Windows thread whose macOS stack is laid out as XNU's: a guard page, 512 KB of stack, then `struct _pthread`, with the TSD base already set.
   - It enters libpthread's `start_wqthread` with XNU's registers and upcall flags.
-  - Returning (`WQOPS_THREAD_RETURN`) never comes back: the thread goes to its Windows stack, waits for the next unit of work there, and enters `start_wqthread` again (`WQ_FLAG_THREAD_REUSE`). Threads are kept, up to 64.
+  - Returning (`WQOPS_THREAD_RETURN`) never comes back: the thread goes to its Windows stack, waits for the next unit of work there, and enters `start_wqthread` again (`WQ_FLAG_THREAD_REUSE`). There are at most 64.
+  - A thread with no work for 5 seconds ends (`XNUWIN_WORKER_IDLE`), but the last idle one stays. It enters `start_wqthread` with -1 events, as XNU sends an idle thread, and libpthread runs its destructors and `bsdthread_terminate`. So what programs keep per thread goes, such as WindowServer's software renderer with its own copy of the wallpaper (`test/idle.c`).
 - **The kevent queue** (`kevent_qos` with `KEVENT_FLAG_WORKQ`): fired knotes go to the event manager's thread or to a kevent thread, as a list on the thread's stack.
 - **Workloops** (`kevent_id`): libdispatch names one per serial queue and Mach channel. One thread at a time serves a workloop; it gets the workloop's fired knotes, with the workloop id just before the list.
   - A thread request (`EVFILT_WORKLOOP`, `NOTE_WL_THREAD_REQUEST`) keeps asking for that thread until libdispatch deletes it.
@@ -431,16 +435,22 @@ WindowServer still composites everything into the framebuffer; nothing about it 
   `/private/var/run/xnuwin-icons/<pid>.ico`, before the list that names the pid. `xnuwin-display` loads it at the
   monitor's icon sizes and sets it with `WM_SETICON`. Each app's windows also get an AppUserModelID of their own,
   `xnuwin.<app name>`, so the taskbar groups them as that app, not as `xnuwin-display.exe`.
-  Not covered: apps whose icon is only in `Assets.car` (CFBundleIconName with no `.icns`; reading it takes Apple's
-  private CoreUI or NSWorkspace's IconServices, not tried yet). An exe's own icon is a resource fixed at build time, so
-  `xnuwin.exe`'s in Task Manager stays xnuwin's; a pinned per-app shortcut (an `.lnk` with the `.ico` and the
-  AppUserModelID) is the way to give an app a launcher of its own.
+  An app whose icon is only in `Assets.car` gets it from NSWorkspace (IconServices), which works while the login's
+  services run. `xnuwin-winlist --apps` writes the icon of every installed app that way, for shortcuts.
+- **What Windows asks of a Mac window** goes the other way, through `/private/var/run/xnuwin-front`: to the front, its close
+  button, was that a click on its yellow button (then the Windows window goes to the taskbar), end the app. `xnuwin-winlist`
+  does it through macOS's accessibility interface. That needs the entitlement `com.apple.private.tcc.allow`
+  (`tools/entitle.c` writes it), and it only answers for apps that launchd started, so `xnuwin-session USER /path/Name.app`
+  opens the app with `launchctl asuser` and `open`, not by itself.
+- **The menu bar** is a strip of its own above the front app's window, as wide as its menus. While a menu is open the strip
+  shows the picture from before, because the menu lies over it in the framebuffer. An app that is in front without a
+  window (Preview without a document) has only the strip, with a taskbar button; the list has a line `0 -1 0 0 0 0 pid name` for it.
 - **Where it stands:** with Finder, the menu bar draws across the top of the Windows desktop, and Cmd+N's window
   appears as a Windows window of its own, with a taskbar button. A click on its list-view button switches it to
   list view, and a drag of its title bar moves it, with the Windows window following.
   At 3440x1440 (an ultrawide monitor) the same holds.
-- **Not done yet:** window shadows are cut off. A click on a Windows app doesn't tell macOS, so an open menu stays
-  open. Nothing starts `xnuwin-winlist` by itself yet. The hidden Windows cursor has been tried only with posted
+- **Not done yet:** window shadows are cut off. Windows can only be on the primary monitor, which is macOS's screen. An app
+  without a close button doesn't answer Windows' Close. The hidden Windows cursor has been tried only with posted
   messages, not with the real mouse.
 
 ### The GPU: host calls and Vulkan

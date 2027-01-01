@@ -31,6 +31,8 @@ extern int verbose;
 #define SLOT_KEEP_SELF 6               // TEB+0x30: NT Self (ntdll's NtCurrentTeb)
 #define SLOT_PEB 12                    // TEB+0x60: NT PEB; also libc's localtime key, so NOT kept (see peb_stand_in)
 #define SLOT_KEEP_DEALLOC 655          // TEB+0x1478: DeallocationStack (kernel stack growth)
+#define SLOT_KEEP_TLS 11               // TEB+0x58: ThreadLocalStoragePointer. When a DLL with static TLS is loaded, the kernel changes it in every
+                                       // thread, running or not, and the old array is freed: never swapped. macOS leaves keys 6 and 11 to Windows.
 #define SLOT_TLS_BASE 656              // TEB+0x1480: TlsSlots[]; ours finds the swap block
 #define TEB_STACK_BASE 1               // TEB+0x08 NT_TIB.StackBase
 #define XNUWIN_GS_TAIL 0x1FD0          // TEB tail: shadow of the pthread fields at %gs:-0x30..-0x8 (patch.c)
@@ -57,6 +59,7 @@ typedef struct swapblk {
     uint64_t orig_stack_base, orig_stack_limit;  // Windows stack, restored before exit
     uint64_t exit_rsp;                 // Windows stack position to finish thread exit on
     uint64_t free_addr, free_size;     // macOS stack to release at exit
+    volatile LONG64 *late;             // where its TSD is noted (kern.c, late_add)
     HANDLE pipe;                       // this thread's connection to xnuwin-server
     // Per-thread syscall state. Kept here, not in __thread variables: MinGW's
     // thread-locals go through TEB+0x58, which holds a macOS TSD slot whenever
@@ -207,7 +210,7 @@ void inject_mapping(const char *mac_path, const char *win_path, const uint8_t *w
                     uint64_t file_off, unsigned char *p, uint64_t len);
 #include "../common/inject.h"
 // sites (file offsets) inside [file_off, file_off + len) of a file whose bytes there are at p
-void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len);
+void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len, uint64_t more);
 // a shared cache's sites per file: from its index under the root, or scanned now and saved
 int inject_cache_sites(const uint8_t uuid[16], int nfiles, const inject_map *const *fmaps, const int *fnmaps,
                        int nimages, const int *img_file, const uint64_t *img_off, inject_site **sites, int *counts);
@@ -220,6 +223,7 @@ typedef struct { uint64_t base, size, off; char path[160]; } fork_fmap;   // for
 int bsd_export_maps(fork_fmap *out, int max);
 void bsd_import_maps(const fork_fmap *in, int n);
 typedef struct { uint64_t addr, len, base, secoff, sec; uint32_t shared, prot; } fork_fview;   // file views (bsd.c)
+#define FORK_FVIEWS 4096
 int bsd_fview_export(fork_fview *out, int max);
 void bsd_fview_uninherit(void);
 int bsd_fview_import(const fork_fview *in, int n);
@@ -227,6 +231,14 @@ int bsd_fview_free(uint64_t addr, uint64_t len);
 int bsd_fview_writable(uint64_t addr, uint64_t len);
 int bsd_fview_private(uint64_t addr, uint64_t len);
 HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off);
+// copies that are views of a section nobody writes to, until they are written to themselves (bsd.c)
+#define COPY_MIN (1ull << 20)
+int bsd_copies(void);
+int bsd_copy_at(uint64_t addr);
+int bsd_copy_fault(uint64_t addr);
+int bsd_copy_protect(uint64_t addr, uint64_t len, int prot);
+uint64_t bsd_copy_map(HANDLE sec, uint64_t off, uint64_t len, uint64_t want, int prot);
+int bsd_copy_view(uint64_t src, uint64_t size, uint64_t dst);
 
 // xnuwin.c
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);

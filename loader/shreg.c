@@ -10,10 +10,10 @@
 //
 // The views: code and read-only data are shared read-only views of the
 // server's sections, so 4.6 GB of cache costs each process no commit. Data is
-// copy-on-write. The 64 KB chunks of code that hold injection sites are
-// private copies, patched (placeholders make room for them inside a view).
+// copy-on-write, and so are the pages of code that hold injection sites: these
+// are patched, and only they are a process's own.
 //
-// A fork child maps the same views, copies the parent's patched chunks, and
+// A fork child maps the same views, copies the parent's patched pages, and
 // copies only the data pages the parent has written.
 //
 // XNUWIN_SHARED_CACHE=0 turns it off: dyld then loads each dylib on its own.
@@ -31,7 +31,7 @@ static NtProtectVirtualMemory_t pNtProtect;
 
 static int enabled = -1;
 static int mapped;
-static uint64_t base, slide;
+static uint64_t base, slide, wish;      // wish: the slide the server has its data for already, 0: any
 static xw_srview *views;
 static int nviews;
 typedef struct { uint64_t addr, size; int writable, exec; uint64_t section, offset; uint8_t *pg; } group;   // pg: see "the data"
@@ -275,7 +275,7 @@ static void unmap_all(void) {
 }
 
 // ---- injection sites in the cache's code -----------------------------------------------------
-// The chunks of code views that hold sites, with their sites. Sites come per cache file,
+// The pages of code views that hold sites, with their sites. Sites come per cache file,
 // from the cache's index (or a scan of its ~3000 images the first time).
 int inject_wants(uint32_t kind);       // inject.c
 static inject_site *fsites[16];
@@ -322,8 +322,8 @@ static int find_sites(uint32_t nfiles) {
     return 0;
 }
 
-// Chunks (64 KB, absolute addresses) of view i that hold sites, sorted; count returned
-static int chunks_of(int vi, uint64_t *out, int max) {
+// Pages (absolute addresses) of view i that hold sites, sorted; count returned
+static int pages_of(int vi, uint64_t *out, int max) {
     const xw_srview *v = &views[vi];
     int n = 0;
     uint32_t f = v->file;
@@ -332,53 +332,36 @@ static int chunks_of(int vi, uint64_t *out, int max) {
         const inject_site *s = &fsites[f][k];
         if (s->off < v->fileoff || s->off + s->len > v->fileoff + v->size || !inject_wants(s->kind)) continue;
         uint64_t a = v->addr + (s->off - v->fileoff);
-        for (uint64_t c = a & ~(GRAN - 1); c <= ((a + s->len - 1) & ~(GRAN - 1)); c += GRAN) {
+        for (uint64_t c = a & ~0xFFFull; c <= a + s->len - 1; c += 0x1000) {
             int dup = 0;
-            for (int j = 0; j < n; j++) if (out[j] == c) dup = 1;
-            if (!dup && n < max) out[n++] = c;
+            for (int j = n - 1; j >= 0 && !dup; j--) dup = out[j] == c;
+            if (dup) continue;
+            if (n == max) return -1;
+            out[n++] = c;
         }
     }
-    for (int i = 1; i < n; i++)                                // insertion sort: few chunks
+    for (int i = 1; i < n; i++)                                // insertion sort: few pages
         for (int j = i; j > 0 && out[j - 1] > out[j]; j--) { uint64_t t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
     return n;
 }
 
-// A code view again, now as shared pieces around private, patched chunks
-static int remap_code(int vi, group *g, const uint64_t *ch, int nch, HANDLE parent) {
+// The sites in a code view: their pages become copy-on-write, so that only these are this process's own (they were whole
+// 64 KB pieces, 1.7 MB in every process), and stay so once they can't be written any more
+static int patch_code(int vi, const uint64_t *pg, int n, HANDLE parent) {
     const xw_srview *v = &views[vi];
-    uint64_t start = g->addr, end = start + ((g->size + GRAN - 1) & ~(GRAN - 1));
     HANDLE self = GetCurrentProcess();
-    if (!UnmapViewOfFile((void *)start)) return -1;
-    if (!pVirtualAlloc2(self, (void *)start, end - start, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0)) return -1;
-    uint64_t a = start;
-    int ci = 0;
-    while (a < end) {
-        int priv = ci < nch && ch[ci] == a, run = 0;
-        while (priv && ci + run < nch && ch[ci + run] == a + (uint64_t)run * GRAN) run++;   // adjacent chunks: one piece
-        uint64_t piece = priv ? (uint64_t)run * GRAN : (ci < nch ? ch[ci] : end) - a;
-        if (a + piece < end && !VirtualFree((void *)a, piece, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return -1;   // split it off
-        uint64_t off = g->offset + (a - start);
-        if (!priv) {
-            if (!pMapViewOfFile3((HANDLE)g->section, self, (void *)a, off, piece, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READ, NULL, 0)) return -1;
-        } else {
-            uint8_t *p = pVirtualAlloc2(self, (void *)a, piece, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
-            if (!p) return -1;
-            if (parent) {                                      // a fork child: the parent's chunks as they are
-                SIZE_T got = 0;
-                if (!ReadProcessMemory(parent, p, p, piece, &got)) return -1;
-            } else {
-                uint8_t *src = MapViewOfFile((HANDLE)g->section, FILE_MAP_READ, (DWORD)(off >> 32), (DWORD)off, piece);
-                if (!src) return -1;
-                memcpy(p, src, piece);
-                UnmapViewOfFile(src);
-                inject_apply("shared cache", "cache index", fsites[v->file], fcounts[v->file], v->fileoff + (a - v->addr), p, piece);
-            }
-            DWORD old;
-            VirtualProtect(p, piece, PAGE_EXECUTE_READ, &old);
-            FlushInstructionCache(self, p, piece);
-            ci += run;
-        }
-        a += piece;
+    for (int i = 0, run; i < n; i += run) {
+        for (run = 1; i + run < n && pg[i + run] == pg[i] + (uint64_t)run * 0x1000;) run++;
+        uint8_t *p = (uint8_t *)(uintptr_t)pg[i];
+        uint64_t len = (uint64_t)run * 0x1000, left = v->addr + v->size - pg[i];
+        DWORD old;
+        if (!VirtualProtect(p, len, PAGE_EXECUTE_WRITECOPY, &old)) return -1;
+        if (parent) {                                          // a fork child: the parent's pages as they are
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(parent, p, p, len, &got)) return -1;
+        } else inject_apply("shared cache", "cache index", fsites[v->file], fcounts[v->file], v->fileoff + (pg[i] - v->addr), p, len < left ? len : left, left);
+        if (!VirtualProtect(p, len, PAGE_EXECUTE_READ, &old)) return -1;
+        FlushInstructionCache(self, p, len);
     }
     return 0;
 }
@@ -485,34 +468,36 @@ static int map_region(uint32_t nfiles, HANDLE parent) {
     mapped = 1;
     for (int i = 0; i < nviews; i++) if (views[i].file == 0 && views[i].fileoff == 0) base = views[i].addr;
     if (find_sites(nfiles)) { LOG("shared region: no cache header at 0x%llx\n", (unsigned long long)base); unmap_all(); mapped = 0; return -1; }
-    int nchunks = 0;
-    for (int k = 0; k < ngroups; k++) {                        // patched chunks in the code
+    int npatched = 0;
+    for (int k = 0; k < ngroups; k++) {                        // patched pages in the code
         if (!groups[k].exec) continue;
         for (int i = 0; i < nviews; i++) {
             if (views[i].addr != groups[k].addr) continue;
-            uint64_t ch[256];
-            int n = chunks_of(i, ch, 256);
-            if (n && remap_code(i, &groups[k], ch, n, parent)) {
+            static uint64_t pg[2048];
+            int n = pages_of(i, pg, 2048);
+            if (n < 0 || patch_code(i, pg, n, parent)) {
                 LOG("shared region: cannot place patched code in 0x%llx (error %lu)\n", (unsigned long long)groups[k].addr, GetLastError());
                 unmap_all(); mapped = 0; return -1;
             }
-            nchunks += n;
+            npatched += n;
         }
     }
     if (parent) for (int k = 0; k < ngroups; k++) if (groups[k].writable) copy_dirty(&groups[k], parent);
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    VLOG("shared region: %d views at 0x%llx (slide 0x%llx), %d patched chunks, %llu us\n", ngroups, (unsigned long long)base,
-         (unsigned long long)slide, nchunks, (unsigned long long)((prof_now() - t0) * 1000000 / (uint64_t)f.QuadPart));
+    VLOG("shared region: %d views at 0x%llx (slide 0x%llx), %d patched pages, %llu us\n", ngroups, (unsigned long long)base,
+         (unsigned long long)slide, npatched, (unsigned long long)((prof_now() - t0) * 1000000 / (uint64_t)f.QuadPart));
     return 0;
 }
 
 // The server's region, if it has one: 0 and mapped, or -1
+static char sim_cache[LD_PATH];        // a program of Xcode's simulator: its cache's main file; else ""
 static int attach(HANDLE parent) {
     uint64_t o[4];
     uint8_t *out = NULL;
     uint32_t outlen = 0;
-    int64_t r = server_call(blk(), OP_SR_GET, NULL, 0, NULL, 0, o, &out, &outlen);
-    if (r || outlen < sizeof(xw_srview)) { free(out); return -1; }
+    int64_t r = sim_cache[0] ? server_call(blk(), OP_SR_SIM, NULL, 0, sim_cache, (uint32_t)strlen(sim_cache) + 1, o, &out, &outlen)
+                             : server_call(blk(), OP_SR_GET, NULL, 0, NULL, 0, o, &out, &outlen);
+    if (r || outlen < sizeof(xw_srview)) { if (!r) wish = o[0]; free(out); return -1; }
     views = (xw_srview *)out; nviews = (int)(outlen / sizeof(xw_srview)); slide = o[0];
     uint32_t nfiles = 0;
     for (int i = 0; i < nviews; i++) if (views[i].file + 1 > nfiles) nfiles = views[i].file + 1;
@@ -521,9 +506,35 @@ static int attach(HANDLE parent) {
 
 void shreg_release(void) {             // execve: the old image's views (their copy-on-write commit)
     if (mapped) { unmap_all(); mapped = 0; }
+    sim_cache[0] = 0;
+}
+
+// dyld_sim maps its shared cache itself, privately, as no kernel shares one for it: 2 GB of copies in each of the 100 programs of
+// an iPhone. The first of its mmaps (the main file's code) brings all of the cache here, in shared views; the others find it there.
+int shreg_sim_mmap(const char *win_path, uint64_t addr, uint64_t size) {
+    static SRWLOCK one = SRWLOCK_INIT;
+    if (!is_enabled()) return 0;
+    AcquireSRWLockExclusive(&one);
+    if (!mapped && win_path && addr == SIM_CACHE_BASE) {
+        snprintf(sim_cache, sizeof sim_cache, "%s", win_path);
+        if (attach(NULL)) { LOG("simulator: its shared cache %s cannot be shared, every program gets a copy\n", win_path); sim_cache[0] = 0; }
+    }
+    int in = 0;                        // (without a path: memory asked for where dyld's dynamic region is, zeros as it should be)
+    for (int i = 0; mapped && !win_path && i < nviews; i++) if (sim_cache[0] && addr == views[i].addr && size == views[i].size && (views[i].initprot & 2)) in = 1;
+    // (a piece may be two views here, back to back: the server cuts the last one before dyld's dynamic region, which got "no memory" for it)
+    uint64_t at = addr;
+    for (int i = 0; mapped && win_path && sim_cache[0] && at < addr + size && i < nviews; i++) {
+        uint64_t e = views[i].addr + ((views[i].size + 0xFFF) & ~0xFFFull);
+        if (at >= views[i].addr && at < e) { at = e; i = -1; }
+    }
+    if (mapped && win_path && sim_cache[0] && size && at >= addr + size) in = 1;
+    ReleaseSRWLockExclusive(&one);
+    return in;
 }
 
 void shreg_fork_child(HANDLE parent) {
+    SIZE_T got = 0;                    // (the same address: the same image)
+    if (!ReadProcessMemory(parent, sim_cache, sim_cache, sizeof sim_cache, &got)) sim_cache[0] = 0;
     if (is_enabled() && attach(parent)) LOG("fork: the shared region could not be mapped again\n");
 }
 
@@ -560,7 +571,7 @@ static int map_and_slide(uint32_t nfiles, const d_shared_file *files, uint32_t n
     // Windows loads apphelp.dll into a process whose program file it sees for the first time, and not again: its place must
     // be kept free, too (each program has a file name of its own, so the first start of each would find no libraries)
     HMODULE seen = GetModuleHandleA("apphelp.dll"), ah = seen ? NULL : LoadLibraryA("apphelp.dll");
-    uint64_t fit = free_slide(s, nmaps, maps);
+    uint64_t fit = wish && !(wish % GRAN) && free_slide(wish, nmaps, maps) == wish ? wish : free_slide(s, nmaps, maps);
     if (ah) FreeLibrary(ah);
     if (fit == ~0ull) LOG("shared region: Windows' own DLLs leave no place for it (tried from slide 0x%llx down)\n", (unsigned long long)s);
     else s = fit;
@@ -615,6 +626,12 @@ static int map_and_slide(uint32_t nfiles, const d_shared_file *files, uint32_t n
 int shreg_syscall(uint32_t n, const int64_t *a, int64_t *val, int *err) {
     switch (n) {
     case 294:                                              // shared_region_check_np(uint64_t *start)
+        if (!a[0]) {                                       // 0: this process gives it up (macOS's dyld, before it starts a simulator's program)
+            shreg_release();
+            for (int f = 0; f < 16; f++) { free(fsites[f]); fsites[f] = NULL; fcounts[f] = 0; }
+            sites_ready = 0;                               // the next one is another cache, with its own places to patch
+            *val = 0; return 1;
+        }
         if (!is_enabled() || (!mapped && attach(NULL))) { *err = D_EINVAL; return 1; }
         if (a[0] && a[0] != -1) *(uint64_t *)a[0] = base;   // -1: dyld only asks whether there is one
         *val = 0;

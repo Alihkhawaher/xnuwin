@@ -31,6 +31,7 @@ typedef struct iosplane {
 typedef struct iosuse {                // what one task holds of a surface
     task *t;
     int refs, use[2];                  // creations and lookups; whether it uses it, per category (0 the usual one)
+    uint64_t view, page;               // the pixels and the shared page in the task: mapped once, unmapped at its last release
 } iosuse;
 typedef struct iosurf {
     uint32_t id;
@@ -115,6 +116,28 @@ static ioval *ossb_parse(const uint8_t *p, uint32_t n) {
         }
     }
     return top;
+}
+// The other way: v in that form, appended to *b (size *n, room *cap). last: v ends the collection it is in.
+static void ossb_bytes(uint8_t **b, uint32_t *n, uint32_t *cap, const void *p, uint32_t len) {
+    uint32_t pad = (len + 3) & ~3u;
+    if (*n + pad > *cap) { *cap = (*n + pad) * 2 + 256; *b = realloc(*b, *cap); }
+    memset(*b + *n, 0, pad); memcpy(*b + *n, p, len); *n += pad;
+}
+static void ossb_put(const ioval *v, int last, uint8_t **b, uint32_t *n, uint32_t *cap) {
+    uint32_t k = last ? OSB_END : 0; uint64_t num = v->n;
+    switch (v->t) {
+    case IV_DICT: case IV_ARRAY:
+        k |= (v->t == IV_DICT ? OSB_DICT : OSB_ARRAY) | (uint32_t)v->cnt; ossb_bytes(b, n, cap, &k, 4);
+        for (int i = 0; i < v->cnt; i++) {
+            if (v->t == IV_DICT) { uint32_t l = (uint32_t)strlen(v->keys[i]) + 1, s = OSB_SYMBOL | l; ossb_bytes(b, n, cap, &s, 4); ossb_bytes(b, n, cap, v->keys[i], l); }
+            ossb_put(v->v[i], i == v->cnt - 1, b, n, cap);
+        }
+        return;
+    case IV_STR: { uint32_t l = (uint32_t)strlen(v->s); k |= OSB_STRING | l; ossb_bytes(b, n, cap, &k, 4); ossb_bytes(b, n, cap, v->s, l); return; }
+    case IV_NUM: k |= OSB_NUMBER | (uint32_t)(v->bits ? v->bits : 64); ossb_bytes(b, n, cap, &k, 4); ossb_bytes(b, n, cap, &num, 8); return;
+    case IV_BOOL: k |= OSB_BOOL | (v->n != 0); ossb_bytes(b, n, cap, &k, 4); return;
+    case IV_DATA: k |= OSB_DATA | v->len; ossb_bytes(b, n, cap, &k, 4); ossb_bytes(b, n, cap, v->d, v->len); return;
+    }
 }
 // The properties a client sent: binary, or XML
 static ioval *ios_props(const uint8_t *p, uint32_t n) {
@@ -204,6 +227,28 @@ static void ios_show(ioval *v, char *o, size_t n) {
         l = strlen(o); snprintf(o + l, n - l, "}");
     }
 }
+// A surface's values (IOSurfaceSetValue: colour space, gamma, a picture's crop ...) are the same for every task that has it. The framework
+// keeps a copy of them and asks again (selector 0xA) when the count in the shared page is another one: +0x20 u32 the count (odd, 2 more at
+// each change), +0x28 u32 their serialized size, 0: none. Among them "CreationProperties", what the surface was made with (simctl ends
+// without it).
+static uint32_t ios_changed(iosurf *s) {
+    uint8_t *b = NULL; uint32_t n = 0, cap = 0;
+    ossb_put(s->values, 1, &b, &n, &cap); free(b);
+    if (!s->shared) return 0;
+    uint32_t count = (*(uint32_t *)(s->shared + 0x20) | 1) + 2;
+    *(uint32_t *)(s->shared + 0x28) = s->values->cnt ? n + 4 : 0;
+    MemoryBarrier();
+    *(volatile uint32_t *)(s->shared + 0x20) = count;
+    return count;
+}
+static void iv_del(ioval *d, const char *key) {            // key "": all but the creation properties
+    for (int i = 0, all = !*key; i < d->cnt; i++) {
+        if (all ? !strcmp(d->keys[i], "CreationProperties") : strcmp(d->keys[i], key)) continue;
+        iv_free(d->v[i]); free(d->keys[i]); d->cnt--;
+        memmove(d->v + i, d->v + i + 1, (size_t)(d->cnt - i) * sizeof *d->v); memmove(d->keys + i, d->keys + i + 1, (size_t)(d->cnt - i) * sizeof *d->keys);
+        i--;
+    }
+}
 static iosurf *ios_create(ioval *props) {
     iosurf *s = calloc(1, sizeof *s);
     s->width = ios_num(props, "IOSurfaceWidth", 1);
@@ -242,6 +287,8 @@ static iosurf *ios_create(ioval *props) {
     }
     s->shared = MapViewOfFile(s->page, FILE_MAP_ALL_ACCESS, 0, 0, 0x10000);
     s->values = iv_new(IV_DICT);
+    if (props) iv_add(s->values, "CreationProperties", iv_copy(props));
+    ios_changed(s);
     s->id = ios_next_id++;
     s->refs = 0;
     s->next = ios_list; ios_list = s;
@@ -282,13 +329,37 @@ static void ios_wrap_copy(iosurf *s, int back) {
     UnmapViewOfFile(v);
 }
 
+static void ios_unmap(task *t, uint64_t *at) {
+    static BOOL (WINAPI *unmap2)(HANDLE, PVOID, ULONG);
+    if (!unmap2) unmap2 = (BOOL (WINAPI *)(HANDLE, PVOID, ULONG))(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "UnmapViewOfFile2");
+    if (*at && unmap2 && t->proc && !unmap2(t->proc, (PVOID)(uintptr_t)*at, 0))
+        VLOG("iokit: IOSurface: unmapping from pid %lu failed (error %lu)\n", t->pid, GetLastError());
+    *at = 0;
+}
+// The surface whose pixels task t has at addr: its section, and addr's offset in it (for a memory entry: SimRenderServer hands
+// the simulated phone its pictures so)
+static HANDLE ios_at(task *t, uint64_t addr, uint64_t size, uint64_t *off) {
+    for (iosurf *s = ios_list; s; s = s->next)
+        for (int i = 0; i < s->nuses; i++) {
+            iosuse *u = &s->uses[i];
+            if (u->t != t || !u->view || addr < u->view || addr >= u->view + s->alloc) continue;
+            *off = addr - u->view;
+            return size <= s->alloc - *off ? s->sec : NULL;
+        }
+    return NULL;
+}
+
 // The creation/lookup reply for task t (mapping the surface there)
 static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     if (c->maxiout < 0x120) return kIOReturnBadArgument;
     int own = s->wrap && s->wrapper == t;
     if (s->wrap && !own) { s->shown = 1; ios_wrap_copy(s, 0); }
-    uint64_t base = own ? s->wrap : ios_map(t, s->sec, s->alloc), page = ios_map(t, s->page, 0x10000);
-    if (!base || !page) return kIOReturnNoMemory;
+    iosuse *u = ios_use(s, t);
+    if (!u) return kIOReturnNoMemory;
+    if (!own && !u->view) u->view = ios_map(t, s->sec, s->alloc);
+    if (!u->page) u->page = ios_map(t, s->page, 0x10000);
+    uint64_t base = own ? s->wrap : u->view, page = u->page;
+    if (!base || !page) { if (!u->refs) { ios_unmap(t, &u->view); ios_unmap(t, &u->page); } return kIOReturnNoMemory; }
     uint32_t n = c->maxiout < IOS_REPLY_SIZE ? c->maxiout : IOS_REPLY_SIZE;
     uint8_t *r = c->iout;
     memset(r, 0, n);
@@ -322,14 +393,13 @@ static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     memcpy(r + 0x58, &np, 4);
     c->niout = n;
     s->refs++;
-    iosuse *u = ios_use(s, t);
-    if (u) u->refs++;
+    u->refs++;
     return 0;
 }
 
 static void ios_release(iosurf *s) {
     if (--s->refs > 0) return;
-    // the memory stays mapped where it was (views are not tracked per task); the section goes with the last view
+    // (the section goes with the last view)
     for (iosurf **pp = &ios_list; *pp; pp = &(*pp)->next) if (*pp == s) { *pp = s->next; break; }
     VLOG("iokit: IOSurface %u released\n", s->id);
     ios_freed += s->alloc;
@@ -351,7 +421,7 @@ static void ios_task_gone(task *t) {
             if (u->t != t) continue;
             for (int k = 0; k < 2; k++) if (u->use[k] && s->shared) InterlockedAdd((volatile LONG *)(s->shared + 0x18 + 4 * k), -u->use[k]);
             int n = u->refs;
-            u->t = NULL; u->refs = u->use[0] = u->use[1] = 0;
+            u->t = NULL; u->refs = u->use[0] = u->use[1] = 0; u->view = u->page = 0;       // (its views went with it)
             if (n > 0) { s->refs -= n - 1; ios_release(s); }
             break;
         }
@@ -397,12 +467,43 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
         memcpy(c->iout, l, c->niout);
         return 0;
     }
-    case 9: {                                                           // set value(id; serialized [value, key] or dict)
-        iosurf *s = c->nsin ? ios_find((uint32_t)in[0]) : NULL;
-        ioval *v = ios_props(c->iin, c->niin);
-        if (s && v && v->t == IV_DICT) for (int i = 0; i < v->cnt; i++) iv_add(s->values, v->keys[i], iv_copy(v->v[i]));
-        if (v) iv_free(v);
-        return s ? 0 : kIOReturnNotFound;
+    // The values. In: u32 id, 8 bytes, then at +0xC what is asked; set and remove answer with the new count
+    case 9: {                                                           // set: serialized [value, key], or [dict of them]
+        iosurf *s = c->niin > 12 ? ios_find(*(const uint32_t *)c->iin) : NULL;
+        ioval *v = s ? ios_props(c->iin + 12, c->niin - 12) : NULL;
+        if (!s) return kIOReturnNotFound;
+        if (v && v->t == IV_ARRAY && v->cnt == 2 && v->v[1]->t == IV_STR) iv_add(s->values, v->v[1]->s, iv_copy(v->v[0]));
+        const ioval *d = v && v->t == IV_ARRAY && v->cnt == 1 ? v->v[0] : v;
+        if (d && d->t == IV_DICT) for (int i = 0; i < d->cnt; i++) iv_add(s->values, d->keys[i], iv_copy(d->v[i]));
+        iv_free(v);
+        uint32_t count = ios_changed(s);
+        return io_out(cn, c, &count, 4);
+    }
+    case 0xA: {                                                         // all of them (+8 u32: the caller has the creation properties): 4 bytes, count, 4 bytes, dict
+        iosurf *s = c->niin > 12 ? ios_find(*(const uint32_t *)c->iin) : NULL;
+        if (!s) return kIOReturnNotFound;
+        uint8_t *b = NULL; uint32_t n = 0, cap = 0, head[4] = { 0, s->shared ? *(uint32_t *)(s->shared + 0x20) : 0, 0, 0xD3 };
+        const char *key = (const char *)c->iin + 12; uint32_t klen = c->niin - 12;
+        ioval *out = iv_new(IV_DICT);
+        for (int i = 0; i < s->values->cnt; i++) {
+            const char *k = s->values->keys[i];
+            if (*key ? strlen(k) >= klen || strcmp(k, key) : *(const uint32_t *)(c->iin + 8) && !strcmp(k, "CreationProperties")) continue;
+            iv_add(out, k, iv_copy(s->values->v[i]));
+        }
+        ossb_bytes(&b, &n, &cap, head, 16);
+        ossb_put(out, 1, &b, &n, &cap);
+        int32_t kr = io_out(cn, c, b, n);
+        iv_free(out); free(b);
+        return kr;
+    }
+    case 0xB: {                                                         // remove: a key, or "" for all
+        iosurf *s = c->niin > 12 ? ios_find(*(const uint32_t *)c->iin) : NULL;
+        if (!s) return kIOReturnNotFound;
+        char key[256]; uint32_t l = c->niin - 12 < 255 ? c->niin - 12 : 255;
+        memcpy(key, c->iin + 12, l); key[l] = 0;
+        iv_del(s->values, key);
+        uint32_t count = ios_changed(s);
+        return io_out(cn, c, &count, 4);
     }
     case 0x22: {                                                        // lookup from a Mach port (its name in the caller)
         entry *e = c->nsin ? ent_get(cn->owner, (uint32_t)in[0]) : NULL;
@@ -443,7 +544,7 @@ static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
         if (index <= 1) ios_count(s, cn->owner, (uint32_t)a[1], index ? -1 : 1);
         else if (index == 5) {
             iosuse *u = ios_use(s, cn->owner);
-            if (u && u->refs > 0) u->refs--;
+            if (u && u->refs > 0 && !--u->refs) { ios_unmap(cn->owner, &u->view); ios_unmap(cn->owner, &u->page); }
             ios_release(s);
         } else if (s->shared) {
             volatile LONG *seed = (volatile LONG *)(s->shared + 0xc);

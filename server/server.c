@@ -929,6 +929,22 @@ static int msg_receive(task *t, uint32_t name, uint32_t option, uint32_t rcv_siz
     return KERN_SUCCESS;
 }
 
+// A memory entry whose section must not be written to (ME_FROZEN: others may have the same one) is about to be shared: it gets
+// a section of its own, with the same bytes. 0: no memory for it
+static int me_thaw(port *p) {
+    if (!(p->me_prot & ME_FROZEN)) return 1;
+    uint64_t base = p->me_offset & ~0xFFFFull, in = p->me_offset - base, n = in + p->me_size;
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(n >> 32), (DWORD)n, NULL);
+    void *to = h ? MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, (SIZE_T)n) : NULL;
+    const void *from = to ? MapViewOfFile(p->section, FILE_MAP_READ, (DWORD)(base >> 32), (DWORD)base, (SIZE_T)n) : NULL;
+    if (from) { memcpy(to, from, (size_t)n); UnmapViewOfFile(from); }
+    if (to) UnmapViewOfFile(to);
+    if (!from) { if (h) CloseHandle(h); return 0; }
+    CloseHandle(p->section);
+    p->section = h; p->me_offset = in; p->me_prot &= ~ME_FROZEN;
+    return 1;
+}
+
 // ---- the kernel MIG server (L held) ---------------------------------------------------------
 static const uint8_t NDR_record[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
 
@@ -954,7 +970,7 @@ static kmsg *reply_port(int id, right give) {
     return r;
 }
 
-// host_get_exception_ports / task_get_exception_ports: MIG's reply with no handlers set: 32 port
+// host_get_exception_ports / task_get_exception_ports / thread_get_exception_ports: MIG's reply with no handlers set: 32 port
 // descriptors (all MACH_PORT_NULL), NDR, masksCnt 0, and the three arrays empty (MIG packs them)
 static kmsg *reply_no_exc_ports(int id) {
     uint32_t size = 24 + 4 + 32 * PORT_DESC_SIZE + 8 + 4;
@@ -1067,6 +1083,7 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             if (!map2) map2 = (PVOID (WINAPI *)(HANDLE, HANDLE, ULONG64, PVOID, SIZE_T, ULONG, ULONG, ULONG))
                 (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "MapViewOfFileNuma2");
             port *me = m->rights[0].p;
+            if (!me_thaw(me)) { r = reply_simple(id, 3); break; }          // KERN_NO_SPACE
             uint64_t addr = *(const uint64_t *)(m->data + 48), size = *(const uint64_t *)(m->data + 56);
             int flags = *(const int32_t *)(m->data + 72), cur = *(const int32_t *)(m->data + 88);
             uint64_t off = *(const uint64_t *)(m->data + 76);
@@ -1174,6 +1191,28 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             port *s = m->nrights ? m->rights[0].p : NULL;
             if (!s || s->ko != KO_SEMAPHORE) r = reply_simple(id, KERN_INVALID_ARGUMENT);
             else { port_kill(s); r = reply_simple(id, KERN_SUCCESS); }
+        } else if (id == 4804) {       // mach_vm_read(task, address, size) -> the bytes, as memory of the caller's own
+            if (m->size < 48) { r = reply_simple(id, MIG_BAD_ARGUMENTS); break; }
+            uint64_t at = *(const uint64_t *)(m->data + 32), len = *(const uint64_t *)(m->data + 40);
+            if (len > 0xFFFFFFFFull) { r = reply_simple(id, KERN_INVALID_ARGUMENT); break; }
+            uint8_t *b = len <= (32u << 20) ? malloc(len ? (size_t)len : 1) : NULL;
+            SIZE_T got = 0;
+            if (!b) { r = reply_simple(id, 6); break; }                   // KERN_RESOURCE_SHORTAGE (this runs under the big lock)
+            if (len && (!ReadProcessMemory(tt->proc, (void *)(uintptr_t)at, b, (SIZE_T)len, &got) || got != len)) {
+                free(b); r = reply_simple(id, 1); break;                  // KERN_INVALID_ADDRESS: all of it, or nothing
+            }
+            r = calloc(1, sizeof *r);
+            r->size = 24 + 4 + OOL_DESC_SIZE + 8 + 4; r->data = calloc(1, r->size);
+            mach_msg_header_t *rh = (void *)r->data;
+            rh->msgh_bits = MACH_MSGH_BITS_COMPLEX; rh->msgh_size = r->size; rh->msgh_id = id + 100;
+            *(uint32_t *)(r->data + 24) = 1;
+            uint8_t *d = r->data + 28;
+            d[9] = 1; d[11] = MACH_MSG_OOL_DESCRIPTOR;                    // a virtual copy
+            *(uint32_t *)(d + 12) = (uint32_t)len;
+            memcpy(d + OOL_DESC_SIZE, NDR_record, 8);
+            *(uint32_t *)(d + OOL_DESC_SIZE + 8) = (uint32_t)len;
+            r->ool = calloc(1, sizeof *r->ool); r->oolsz = calloc(1, sizeof *r->oolsz);
+            r->ool[0] = b; r->oolsz[0] = (uint32_t)len; r->nool = 1;
         } else if (id == 4815 || id == 4816) {   // mach_vm_region(_recurse) of another task: ps and top do without its regions
             r = reply_simple(id, 46);  // KERN_NOT_SUPPORTED
         } else { LOG("pid %lu: task routine %d not supported yet\n", t->pid, id); r = reply_simple(id, MIG_BAD_ID); }
@@ -1349,6 +1388,9 @@ static void kernel_server(task *t, port *kp, kmsg *m) {
             }
         }
         if (id == 3616 || id == 3617) { r = reply_simple(id, KERN_SUCCESS); break; }   // thread_policy, thread_policy_set
+        if (id == 3613) { r = reply_simple(id, KERN_SUCCESS); break; }   // thread_set_exception_ports: accepted, as the task's (a thread of the caller's: kern.c)
+        if (id == 3614) { r = reply_no_exc_ports(id); break; }   // thread_get_exception_ports: none set. Spotlight's index asks it of each of its threads, and
+                                                                 // aborts when it fails: managedcorespotlightd ended at every start, and Photos' import waited for it
         if (id == 3618 && m->size >= 40) {   // thread_policy_get(thread, flavor, count, get_default) -> zeros, but for:
             // XNU says get_default for EXTENDED and PRECEDENCE only when the thread is real-time, and for TIME_CONSTRAINT when it
             // isn't. Core Audio tells a real-time thread by the first ("not allowed on the IO thread": it could play nothing).
@@ -2308,8 +2350,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
             break;
         }
         case OP_MEMENTRY_NEW: {
-            HANDLE h = NULL;
-            if (!DuplicateHandle(t->proc, (HANDLE)(uintptr_t)q->a[0], GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            HANDLE h = NULL, from = t->proc, sec = (HANDLE)(uintptr_t)q->a[0];
+            if (!sec) { from = GetCurrentProcess(); sec = ios_at(t, q->a[2], q->a[1], &q->a[2]); }    // a surface's pixels: the section is ours
+            if (!sec || !DuplicateHandle(from, sec, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
                 r.ret = KERN_INVALID_ARGUMENT; break;
             }
             port *p = port_new(KO_MEMENTRY);
@@ -2356,6 +2399,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
         case OP_MEMENTRY_MAP: {
             entry *e = ent_get(t, (uint32_t)q->a[0]);
             if (!e || !e->p || e->p->ko != KO_MEMENTRY) { r.ret = KERN_INVALID_ARGUMENT; break; }
+            if (!q->a[1] && !me_thaw(e->p)) { r.ret = 3; break; }          // KERN_NO_SPACE
             HANDLE h = NULL;
             if (!e->p->section) LOG("pid %lu maps a memory entry whose memory was let go (its send rights were counted 0)\n", t->pid);
             if (!DuplicateHandle(GetCurrentProcess(), e->p->section, t->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -2522,6 +2566,15 @@ int main(int argc, char **argv) {
     vfs_init(session);
     server_root = root;
     if (root) SetEnvironmentVariableA("XNUWIN_ROOT", root);   // what we start (xnuwin-display) looks for the Mac's sound there
+    if (root) {                        // files of memory (loader/filemem.c) that a power cut left; one in use only gets its name removed
+        char p[1200]; WIN32_FIND_DATAA d;
+        snprintf(p, sizeof p, "%s\\.xnuwin\\memory\\*-*", root);
+        HANDLE h = FindFirstFileA(p, &d);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { snprintf(p, sizeof p, "%s\\.xnuwin\\memory\\%s", root, d.cFileName); DeleteFileA(p); } while (FindNextFileA(h, &d));
+            FindClose(h);
+        }
+    }
     if (root) ondemand_init(root);     // launchd's job files: services on demand (ondemand.c)
     extern void dnssd_start(const char *root, int verbose);
     if (root) dnssd_start(root, verbose);   // host names: /var/run/mDNSResponder, answered by Windows (dnssd.c)

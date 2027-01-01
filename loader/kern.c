@@ -16,6 +16,7 @@
 #include "xnuwin.h"
 #include "mem.h"
 #include "../common/proto.h"
+extern int xnuwin_dyld_env;                // dyldboot.c: the program brings settings for dyld
 int responsible_ask(int64_t call, const uint64_t *x);          // bsd.c
 
 // ---- Darwin constants --------------------------------------------------------
@@ -343,6 +344,11 @@ static DWORD vm_prot_to_win(int p) {
 // its worker threads idle. XNUWIN_LAZY_TAGS=lo-hi picks the lazy tags instead (debugging); XNUWIN_EAGER_MEMORY: none.
 // Any other process: from when it has vImage loaded (draws(): dyld's list of images, looked at again when it grew).
 // secinitd draws an icon for an app's container, and crashed the same way: no sandboxed app started after that.
+static int simulated(void) {                   // a program of a simulated iPhone, iPad, Watch, TV or Vision Pro
+    static int yes = -1;
+    if (yes < 0) yes = strstr(GetCommandLineA(), ".simruntime/Contents/Resources/RuntimeRoot/") != NULL || strstr(GetCommandLineA(), "/CoreSimulator/Devices/") != NULL;
+    return yes;
+}
 static int draws(void) {
     extern uint64_t xnuwin_dyld_info_addr;
     extern void mem_commit_lazy(uint64_t below);
@@ -363,13 +369,24 @@ static int draws(void) {
             p[k + got] = 0;
             if (memchr(p + k, 0, got)) break;
         }
-        if (strstr(p, "/vImage.framework/")) {
+        if (strstr(p, "/vImage.framework/") || (simulated() && strstr(p, "/CoreGraphics.framework/"))) {
             if (!InterlockedExchange(&yes, 1)) mem_commit_lazy(64ull << 20);
             return 1;
         }
     }
     seen = n;
     return 0;
+}
+// A program of the desktop (apps, their services, daemons), not a command: a shell forks for each line, and a fork reads
+// all of a region that is a view of a file (fork.c)
+static int stays(void) {
+    static int yes = -1;
+    if (yes < 0) {
+        const char *c = GetCommandLineA();
+        yes = strstr(c, ".app/Contents/") || strstr(c, ".appex/") || strstr(c, ".xpc/") || strstr(c, ".framework/") || strstr(c, "/System/Library/") ||
+              strstr(c, "/usr/libexec/") || strstr(c, "/usr/sbin/");
+    }
+    return yes;
 }
 static int lazy_tag(uint32_t flags) {
     uint32_t tag = flags >> 24;
@@ -379,7 +396,9 @@ static int lazy_tag(uint32_t flags) {
         const char *c = GetCommandLineA();
         app = (strstr(c, ".app/Contents/MacOS/") || strstr(c, ".appex/Contents/MacOS/") || strstr(c, "/iconservicesagent") ||
                strstr(c, "/usr/bin/sips") || strstr(c, "/usr/bin/qlmanage") || strstr(c, "QuickLook") ||
-               strstr(c, "/VTDecoderXPCService") || strstr(c, "/VTEncoderXPCService")) && !getenv("XNUWIN_LAZY_TAGS");
+               strstr(c, "/VTDecoderXPCService") || strstr(c, "/VTEncoderXPCService") ||
+               // the simulated iPhone's: its apps are flat folders (SpringBoard.app/SpringBoard crashed at its first icon), backboardd draws the screen
+               (simulated() && (strstr(c, ".app/") || strstr(c, ".appex/") || strstr(c, "/usr/libexec/backboardd")))) && !getenv("XNUWIN_LAZY_TAGS");
     }
     if (app) return 0;
     const char *only = getenv("XNUWIN_LAZY_TAGS");
@@ -393,14 +412,26 @@ static int lazy_tag(uint32_t flags) {
     if (ws < 0) ws = strstr(GetCommandLineA(), "/WindowServer\"") != NULL || strstr(GetCommandLineA(), "/com.apple.WebKit.GPU\"") != NULL;
     return ws ? tag >= 52 : 1;
 }
-// debugging: XNUWIN_BIGALLOC=1, each allocation of 256 MB or more on stderr, with who asked (two frames up)
+// debugging: XNUWIN_BIGALLOC=<MB>[,<folder>]: each allocation of that much or more, with who asked, on stderr or in
+// <folder>\big-<pid>.log (a daemon's stderr goes nowhere)
+static int64_t trace_depth;
+static void tr_callers(char *o, size_t n, const uint64_t *gf);
 static void big_alloc_log(const char *how, uint64_t size, DWORD prot, int lazy, uint64_t flags) {
-    static int on = -1;
-    if (on < 0) on = getenv("XNUWIN_BIGALLOC") != NULL;
-    if (!on || size < (256ull << 20)) return;
+    static uint64_t least; static FILE *f;
+    if (!least) {
+        const char *e = getenv("XNUWIN_BIGALLOC"), *d = e ? strchr(e, ',') : NULL;
+        uint64_t mb = e ? strtoull(e, NULL, 10) : 0;
+        if (d) { char fn[MAX_PATH]; snprintf(fn, sizeof fn, "%s\\big-%lu.log", d + 1, (unsigned long)GetCurrentProcessId()); f = fopen(fn, "a"); }
+        if (mb) trace_depth = 24;
+        least = mb ? mb << 20 : ~0ull;
+    }
+    if (size < least) return;
+    char who[4096] = "";
     uint64_t *gf = blk() ? blk()->gate_frame : NULL;
-    fprintf(stderr, "[xnuwin] big alloc %s: %llu MB, prot 0x%lx, %s, flags 0x%llx, caller %p\n", how, (unsigned long long)(size >> 20),
-            prot, lazy ? "reserved" : "committed", (unsigned long long)flags, gf ? (void *)gf[0] : NULL);
+    if (gf) tr_callers(who, sizeof who, gf);
+    fprintf(f ? f : stderr, "[xnuwin] big alloc %s: %llu KB, prot 0x%lx, %s, flags 0x%llx, thread %lu: %s\n", how, (unsigned long long)(size >> 10),
+            prot, lazy ? "reserved" : "committed", (unsigned long long)flags, GetCurrentThreadId(), who);
+    fflush(f ? f : stderr);
 }
 // The window server's large blocks: given back, kept for the next of their size. Drawing without a GPU it takes megabytes for
 // each piece of the screen and gives them back at once, about 30 times for one picture of a video in a window, and Windows
@@ -455,6 +486,7 @@ static void *vm_alloc(void *want, uint64_t size, DWORD prot, int lazy) {
 static void *vm_alloc_over(void *want, uint64_t size, DWORD prot, int lazy) {
     MEMORY_BASIC_INFORMATION m;
     size = (size + 0xFFF) & ~0xFFFull;
+    vm_late_wait((uint64_t)want, size);
     if (!VirtualQuery(want, &m, sizeof m) || m.State == MEM_FREE) return vm_alloc(want, size, prot, lazy);
     if (m.Type == MEM_MAPPED && bsd_fview_private((uint64_t)want, size) < 0) return NULL;   // over a file's view: not into the file
     void *p = VirtualAlloc(want, size, MEM_COMMIT, PAGE_READWRITE);
@@ -544,7 +576,10 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
     // draws with. JavaScriptCore asks for its 4 GB structure heap so (4 GB aligned, read-write), and Safari took
     // 4 GB of Windows commit for it at start. (cur_prot 0 is not "none" here: callers pass it for the default,
     // read-write; CoreAnimation's image buffers, made shared memory at once, broke when they were only reserved.)
-    int none = size >= (256ull << 20);
+    // And libdispatch's heap (tag 74), 8 MB for each processor and hardly used: 288 MB with 36 processors was only reserved,
+    // but 64 MB with 8 was committed, in each program: 7 GB of the commit limit on the PCs that have least of it.
+    int none = size >= (256ull << 20) || (uint32_t)flags >> 24 == 74;
+    if (!(flags & VM_FLAGS_ANYWHERE)) vm_late_wait(*addrp, size);
     if (((uint32_t)flags >> 24) == VM_MEMORY_GENEALOGY && mask <= 0xFFFF) {   // to be shared: a section (see above)
         uint64_t sz = (size + 0xFFF) & ~0xFFFull;
         big_section("mach_vm_map (to be shared)", sz);
@@ -595,11 +630,17 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
             return KERN_SUCCESS;
         }
     }
-    if (!(flags & VM_FLAGS_ANYWHERE)) p = vm_alloc((void *)*addrp, size, prot, none || lazy_tag((uint32_t)flags));
+    if ((flags & VM_FLAGS_ANYWHERE) && (uint32_t)flags >> 24 == VM_MEMORY_STACK && mask <= 0xFFFF && prot == PAGE_READWRITE &&
+        size >= (256u << 10)) p = stack_alloc(size, 0x10000);          // pthread_create's: the pthread struct is at its top
+    else if (!(flags & VM_FLAGS_ANYWHERE)) p = vm_alloc((void *)*addrp, size, prot, none || lazy_tag((uint32_t)flags));
     else if (mask <= 0xFFFF) p = vm_alloc(NULL, size, prot, none || lazy_tag((uint32_t)flags));   // Windows allocations are 64 KB aligned anyway
     else {                             // larger alignment
         int lazy = none || lazy_tag((uint32_t)flags);       // malloc's regions come this way (1 MB aligned)
         big_alloc_log("aligned", size, prot, lazy, (uint64_t)flags | mask << 32);
+        if (prot == PAGE_READWRITE && size >= (1u << 20) && size <= (32u << 20) && stays() && (p = filemem_alloc(size, mask + 1))) {
+            *addrp = (uint64_t)p;
+            return KERN_SUCCESS;
+        }
         p = place_alloc_aligned(NULL, size, lazy ? MEM_RESERVE | MEM_WRITE_WATCH : MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                                 lazy ? PAGE_NOACCESS : prot, mask + 1);
         if (p && lazy) mem_track_lazy((uint64_t)p, size, prot);
@@ -622,34 +663,37 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
 #define MAP_MEM_NAMED_CREATE 0x020000
 #define MAP_MEM_VM_COPY 0x200000
 #define MAP_MEM_VM_SHARE 0x400000
+#define COPY_KEEP (32ull << 20)        // a larger copy is not kept to be sent again
 // Private memory (one whole Windows allocation) as a section, for a memory entry. share: the
 // section takes the memory's place (same address, same bytes: a view now), so the entry and
 // this task see one memory; else a copy of it as it is now (MAP_MEM_VM_COPY). NULL if the
 // memory is not a whole allocation of ours.
-static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off) {   // reuse: a read-only copy may be an earlier one
+static HANDLE make_shareable(uint64_t addr, uint64_t size, int share, int reuse, uint64_t *off) {   // reuse: a read-only copy may be an earlier one
     MEMORY_BASIC_INFORMATION m;
     if (VirtualQuery((void *)addr, &m, sizeof m) && m.Type == MEM_PRIVATE) {   // a lazy allocation: all of it committed
         uint64_t ab = (uint64_t)m.AllocationBase, ae = ab;                     // first, as it moves whole (mem.c)
         while (VirtualQuery((void *)ae, &m, sizeof m) && (uint64_t)m.AllocationBase == ab && m.State != MEM_FREE) ae += m.RegionSize;
         mem_commit_range(ab, ae - ab);
     }
-    if (!VirtualQuery((void *)addr, &m, sizeof m) || m.State != MEM_COMMIT || m.Type != MEM_PRIVATE) return NULL;
+    if (!VirtualQuery((void *)addr, &m, sizeof m) || m.State != MEM_COMMIT || (m.Type != MEM_PRIVATE && !filemem_has(addr))) return NULL;
     uint64_t base = (uint64_t)m.AllocationBase, end = base;
     DWORD prot = m.Protect;
     while (VirtualQuery((void *)end, &m, sizeof m) && (uint64_t)m.AllocationBase == base && m.State == MEM_COMMIT) end += m.RegionSize;
     if (VirtualQuery((void *)end, &m, sizeof m) && (uint64_t)m.AllocationBase == base) return NULL;   // partly reserved: not ours to move
+    if (addr + size > end) return NULL;                                      // it goes on in the next allocation
     uint64_t sz = end - base;
     *off = addr - base;
-    // A copy (MAP_MEM_VM_COPY) of memory that hasn't changed since the last copy: that copy again. XNU's copies are
+    // A copy (MAP_MEM_VM_COPY) with the same bytes as an earlier one: that one again. XNU's copies are
     // copy-on-write and cost nothing until written; these are whole, and lsd hands its database out so, to every
     // client that asks: almost 1 GB of identical copies in a few seconds, each charged to the commit limit.
+    // (It copies the database for each of them first: other addresses, the same bytes.)
     static struct { uint64_t base, sz; HANDLE sec; uint8_t *view; } last[8];
     static SRWLOCK last_lk = SRWLOCK_INIT;
     if (!share && reuse) {
         AcquireSRWLockExclusive(&last_lk);
         for (int i = 0; i < 8; i++) {
             HANDLE d = NULL;
-            if (last[i].base == base && last[i].sz == sz && !memcmp(last[i].view, (void *)base, (size_t)sz) &&
+            if (last[i].sz == sz && !memcmp(last[i].view, (void *)base, (size_t)sz) &&
                 DuplicateHandle(GetCurrentProcess(), last[i].sec, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
                 ReleaseSRWLockExclusive(&last_lk);
                 return d;
@@ -667,7 +711,15 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
         AcquireSRWLockExclusive(&last_lk);
         static int next;
         int i = 0;
-        while (i < 8 && !(last[i].base == base && last[i].sz == sz)) i++;
+        for (int k = 0; k < 8; k++) {  // those that nobody else has any more go first
+            static LONG (NTAPI *query)(HANDLE, int, void *, ULONG, ULONG *);
+            if (!query) query = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+            ULONG o[14] = { 0 };       // OBJECT_BASIC_INFORMATION: [2] is the number of handles, in all processes
+            if (last[k].view && last[k].sz >= COPY_MIN && query && query(last[k].sec, 0, o, sizeof o, NULL) >= 0 && o[2] == 1) {
+                UnmapViewOfFile(last[k].view); CloseHandle(last[k].sec); memset(&last[k], 0, sizeof last[k]);
+            }
+        }
+        while (i < 8 && last[i].view && !(last[i].base == base && last[i].sz == sz)) i++;
         if (i == 8) i = next++ % 8;
         if (last[i].view) { UnmapViewOfFile(last[i].view); CloseHandle(last[i].sec); }
         HANDLE keep = NULL;
@@ -688,7 +740,7 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     DWORD was;
     VirtualProtect((void *)base, (SIZE_T)sz, PAGE_READONLY, &was);
     memcpy(tmp, (void *)base, (size_t)sz);
-    int done = place_swap(base, sz, sec);
+    int done = place_swap(base, sz, sec, 0, PAGE_READWRITE);
     if (!done) VLOG("shared memory: 0x%llx (0x%llx bytes) is not made of a placeholder\n", (unsigned long long)base, (unsigned long long)sz);
     int freed = done || VirtualFree((void *)base, 0, MEM_RELEASE);
     DWORD ferr = freed ? 0 : GetLastError(), merr = done < 0 ? GetLastError() : 0;
@@ -714,6 +766,27 @@ static HANDLE make_shareable(uint64_t addr, int share, int reuse, uint64_t *off)
     UnmapViewOfFile(tmp);
     shared_add(base, sz, sec);
     return sec;
+}
+// Can all of [addr, addr+size) be read? What is lazy of it is committed first.
+static int readable(uint64_t addr, uint64_t size) {
+    MEMORY_BASIC_INFORMATION m;
+    if (!size || addr + size < addr) return 0;
+    mem_prepare(addr, size, 0);
+    for (uint64_t a = addr; a < addr + size; a = (uint64_t)m.BaseAddress + m.RegionSize)
+        if (!VirtualQuery((void *)a, &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || (m.Protect & 0xFF) == PAGE_EXECUTE) return 0;
+    return 1;
+}
+static void entry_reply(uint8_t *rcv, uint32_t reply_port, uint32_t name, uint64_t sz) {     // 4817's
+    static const uint8_t ndr[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+    memset(rcv, 0, 56);
+    mach_msg_header_t *rh = (void *)rcv;
+    rh->msgh_bits = MACH_MSGH_BITS_COMPLEX | 0x12; rh->msgh_size = 56; rh->msgh_local_port = reply_port; rh->msgh_id = 4917;
+    *(uint32_t *)(rcv + 24) = 1;       // one descriptor: the entry's send right
+    *(uint32_t *)(rcv + 28) = name;
+    rcv[28 + 10] = 17;                 // MACH_MSG_TYPE_PORT_SEND (moved to us)
+    rcv[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+    memcpy(rcv + 40, ndr, 8);
+    memcpy(rcv + 48, &sz, 8);
 }
 static void mig_error_reply(uint8_t *rcv, uint32_t reply_port, int id, int64_t kr) {
     static const uint8_t ndr[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };   // NDR_record: little-endian ints
@@ -789,7 +862,7 @@ static int remap_shared(uint64_t src, uint64_t size, uint64_t *at, int anywhere)
         // start, so the one asked to come forward when another quit took it for changed, and stayed behind.
         uint64_t left = 0, off = 0, o;
         HANDLE sec = NULL;
-        if (!share_piece(src, &left, &off, &sec) && (!make_shareable(src, 1, 0, &o) || !share_piece(src, &left, &off, &sec))) return 0;
+        if (!share_piece(src, &left, &off, &sec) && (!make_shareable(src, 1, 1, 0, &o) || !share_piece(src, &left, &off, &sec))) return 0;
         void *v = left >= size && !(off & 0xFFFF) ? place_map(sec, FILE_MAP_WRITE, off, (SIZE_T)size, NULL) : NULL;
         if (!v) { CloseHandle(sec); return 0; }
         shared_add_at((uint64_t)(uintptr_t)v, size, sec, off);
@@ -806,7 +879,7 @@ static int remap_shared(uint64_t src, uint64_t size, uint64_t *at, int anywhere)
         if (n == 32) goto fail;
         if (!share_piece(a, &left, &off, &pc[n].sec)) {
             uint64_t o;
-            if (!make_shareable(a, 1, 0, &o) || !share_piece(a, &left, &off, &pc[n].sec)) goto fail;
+            if (!make_shareable(a, 1, 1, 0, &o) || !share_piece(a, &left, &off, &pc[n].sec)) goto fail;
         }
         if (left > src + size - a) left = src + size - a;
         if ((left | off) & 0xFFFF) { n++; goto fail; }
@@ -870,6 +943,8 @@ static int local_vm_remap(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, 
     MEMORY_BASIC_INFORMATION mi;
     mem_prepare(src, size, 0);                                 // lazy pages: committed first (mem.c)
     if (!(flags & 1)) mem_prepare(addr, size, 1);
+    if (bsd_copy_at(src)) bsd_fview_private(src, size);
+    if (!(flags & 1) && bsd_copy_at(addr)) bsd_fview_private(addr, size);
     if (!size || !VirtualQuery((void *)src, &mi, sizeof mi) || mi.State != MEM_COMMIT) { mig_error_reply(rcv, reply_port, 4813, 1); return 1; }
     DWORD sprot = mi.Protect & 0xff, old;
     uint8_t *tmp = NULL;
@@ -921,6 +996,7 @@ static int local_vm_copy(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, u
     if (!copy) { mig_error_reply(rcv, reply_port, id, 0); return 1; }
     uint64_t src = *(const uint64_t *)(msg + 32), size = *(const uint64_t *)(msg + 40), dst = *(const uint64_t *)(msg + 48);
     int64_t kr = 0;
+    if (size >= COPY_MIN && bsd_copy_view(src, size, dst)) { mig_error_reply(rcv, reply_port, id, 0); return 1; }
     mem_prepare(dst, size, 1);         // ReadProcessMemory: lazy pages and the shared cache's data, before Windows
     mem_prepare(src, size, 0);         // writes the one and reads the other (mem.c)
     for (uint64_t a = dst & ~0xFFFull; a < dst + size && !kr; ) {   // the destination: mapped and writable throughout
@@ -956,7 +1032,7 @@ static int win_to_vm_prot(DWORD p) {
 static int region_at(uint64_t a, MEMORY_BASIC_INFORMATION *m, int *prot) {   // 0: nothing is mapped there (m says how far)
     if (!VirtualQuery((void *)(uintptr_t)a, m, sizeof *m)) { m->RegionSize = 0; return 0; }
     uint32_t lz = m->State == MEM_FREE ? 0 : m->State == MEM_RESERVE ? mem_lazy_prot(a) : 0;
-    *prot = win_to_vm_prot(m->State == MEM_RESERVE ? lz : m->Protect);
+    *prot = m->Type == MEM_MAPPED && bsd_copy_at(a) ? bsd_copy_at(a) : win_to_vm_prot(m->State == MEM_RESERVE ? lz : m->Protect);
     return m->State != MEM_FREE;
 }
 static int local_vm_region(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, uint32_t rcv_size, uint32_t option) {
@@ -974,7 +1050,7 @@ static int local_vm_region(const uint8_t *msg, uint32_t send_size, uint8_t *rcv,
         a = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
     }
     uint64_t base = (uint64_t)(uintptr_t)m.BaseAddress, end = base + m.RegionSize;
-    void *ab = m.AllocationBase; DWORD ap = m.AllocationProtect, type = m.Type;
+    void *ab = m.AllocationBase; DWORD ap = m.AllocationProtect, type = bsd_copy_at(a) ? MEM_PRIVATE : m.Type;
     while (region_at(end, &m, &p2) && m.AllocationBase == ab && p2 == prot) end = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
     uint64_t size = end - base;
     memset(rcv, 0, 104);
@@ -1065,12 +1141,25 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         int64_t kr;
         if (!object) kr = vm_map_anon(&addr, size, mask, flags, cur);
         else {                         // a memory entry: its section, from xnuwin-server
-            uint64_t a[1] = { object };
+            uint64_t a[2] = { object, *(const uint32_t *)(msg + 84) != 0 };       // copy = TRUE: what is written stays here
             xw_resp r;
-            kr = rpc(b, OP_MEMENTRY_MAP, a, 1, NULL, 0, &r, NULL, NULL);
+            kr = rpc(b, OP_MEMENTRY_MAP, a, 2, NULL, 0, &r, NULL, NULL);
             if (!kr) {
                 HANDLE sec = (HANDLE)(uintptr_t)r.o[0];
                 if (!size) size = r.o[1];
+                if ((r.o[3] & ME_FROZEN) && off + size <= r.o[1]) {               // a copy (bsd.c)
+                    addr = bsd_copy_map(sec, r.o[2] + off, size, flags & VM_FLAGS_ANYWHERE ? 0 : addr, cur & (int)r.o[3]);
+                    if (!addr && (flags & VM_FLAGS_ANYWHERE)) {                   // no room in the table: a plain one
+                        uint64_t at = 0;
+                        void *p = map_section(sec, r.o[2] + off, size, &at, 1, VM_PROT_READ) ? NULL : vm_alloc(NULL, size, PAGE_READWRITE, 0);
+                        if (p) memcpy(p, (void *)at, (size_t)size);
+                        if (at) UnmapViewOfFile((void *)(at & ~0xFFFFull));
+                        addr = (uint64_t)p;
+                    }
+                    CloseHandle(sec);  // the view has its own
+                    if (!addr) kr = KERN_NO_SPACE;
+                    goto mapped;
+                }
                 kr = off + size > r.o[1] ? KERN_INVALID_ARGUMENT
                    : map_section(sec, r.o[2] + off, size, &addr, (flags & VM_FLAGS_ANYWHERE) != 0, cur & (int)r.o[3]);
                 // kept with the view: a memory entry can be made of it in turn (CVMServer hands a client's
@@ -1082,6 +1171,7 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
                             flags, cur, (unsigned long long)kr);
             } else LOG("mach_vm_map: port 0x%x is no memory entry here (0x%llx)\n", object, (unsigned long long)kr);
         }
+    mapped:
         if (kr) { mig_error_reply(rcv, reply_port, 4811, kr); return 1; }
         memset(rcv, 0, 44);
         mach_msg_header_t *r = (void *)rcv;
@@ -1098,49 +1188,136 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         mig_error_reply(rcv, reply_port, 4817, KERN_INVALID_ARGUMENT); return 1;
     }
     HANDLE sec;
+    int freeze = 0;                    // a copy that everybody who maps it copies in turn (bsd.c): never written to
     uint64_t sz = (size + 0xFFF) & ~0xFFFull;
     if (perm & MAP_MEM_NAMED_CREATE) {  // new memory, not mapped yet
         big_section("mach_make_memory_entry_64 (new)", sz);
         sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     } else {                           // memory we have: a section's view (see "shared memory"), or made one
         HANDLE mine = shared_find(addr, &off), fv = NULL;
+        freeze = (perm & MAP_MEM_VM_COPY) && !mine && size >= COPY_MIN && bsd_copies();
         // memory mapped from a file (iconservicesagent's finished icon, copied to the program that asked)
         if (!mine) mine = fv = bsd_fview_section(addr, size, (perm & MAP_MEM_VM_COPY) != 0, &off);
         // without MAP_MEM_VM_COPY the entry shares the memory, as XNU's default named entry does (coreservicesd
         // shares a page with each client so: no flag at all)
-        if (!mine) mine = make_shareable(addr, !(perm & MAP_MEM_VM_COPY), !(perm & 2), &off);        if (!mine || !DuplicateHandle(GetCurrentProcess(), mine, GetCurrentProcess(), &sec, 0, FALSE, DUPLICATE_SAME_ACCESS)) sec = NULL;
+        // (libdispatch, and so XPC with data of 16 KB or more, asks for copies that may be written to, and the receiver
+        // maps them with copy = TRUE: then the section stays as it is, and may serve all who are sent the same)
+        if (!mine) mine = make_shareable(addr, size, !(perm & MAP_MEM_VM_COPY), !(perm & 2) || (freeze && size <= COPY_KEEP), &off);
+        if (!mine) {                   // an IOSurface's pixels: xnuwin-server mapped them here, and has their section
+            MEMORY_BASIC_INFORMATION m;
+            uint64_t a[4] = { 0, sz, addr, (uint64_t)(perm & 7) };
+            xw_resp r;
+            int view = VirtualQuery((void *)addr, &m, sizeof m) && m.Type == MEM_MAPPED && m.State == MEM_COMMIT;
+            // a copy needs the bytes only: whatever they lie in, over several allocations, or in one whose end was given back (libdispatch
+            // does that; the simulated phone's Settings stopped at the failed send)
+            if ((perm & MAP_MEM_VM_COPY) && readable(addr, size)) {                                              // as it is now
+                void *v = NULL;
+                mine = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+                if (mine) v = MapViewOfFile(mine, FILE_MAP_WRITE, 0, 0, 0);
+                if (v) { memcpy(v, (void *)addr, (size_t)size); UnmapViewOfFile(v); off = 0; }
+                else if (mine) { CloseHandle(mine); mine = NULL; }
+            } else if (view && !rpc(b, OP_MEMENTRY_NEW, a, 4, NULL, 0, &r, NULL, NULL)) {
+                entry_reply(rcv, reply_port, (uint32_t)r.o[0], sz); return 1;
+            }
+        }
+        if (!mine || !DuplicateHandle(GetCurrentProcess(), mine, GetCurrentProcess(), &sec, 0, FALSE, DUPLICATE_SAME_ACCESS)) sec = NULL;
         if (!mine) LOG("mach_make_memory_entry_64: 0x%llx (size 0x%llx, permission 0x%x): not shareable here\n",
                        (unsigned long long)addr, (unsigned long long)size, perm);
         if (fv) CloseHandle(fv);
         else if (mine && (perm & MAP_MEM_VM_COPY) && !shared_find(addr, &(uint64_t){ 0 })) CloseHandle(mine);   // a copy's own section
     }
     if (!sec) { mig_error_reply(rcv, reply_port, 4817, KERN_INVALID_ARGUMENT); return 1; }
-    uint64_t a[4] = { (uint64_t)(uintptr_t)sec, sz, off, (uint64_t)(perm & 7) }, o = 0;
+    uint64_t a[4] = { (uint64_t)(uintptr_t)sec, sz, off, (uint64_t)(perm & 7) | (freeze ? ME_FROZEN : 0) }, o = 0;
     xw_resp r;
     int64_t kr = rpc(b, OP_MEMENTRY_NEW, a, 4, NULL, 0, &r, NULL, NULL);
     o = r.o[0];
     CloseHandle(sec);                  // the server has its own
     if (kr) { mig_error_reply(rcv, reply_port, 4817, kr); return 1; }
-    memset(rcv, 0, 56);
-    mach_msg_header_t *rh = (void *)rcv;
-    rh->msgh_bits = MACH_MSGH_BITS_COMPLEX | 0x12; rh->msgh_size = 56; rh->msgh_local_port = reply_port; rh->msgh_id = 4917;
-    *(uint32_t *)(rcv + 24) = 1;       // one descriptor: the entry's send right
-    *(uint32_t *)(rcv + 28) = (uint32_t)o;
-    rcv[28 + 10] = 17;                 // MACH_MSG_TYPE_PORT_SEND (moved to us)
-    rcv[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
-    memcpy(rcv + 40, ndr, 8);
-    memcpy(rcv + 48, &sz, 8);
+    entry_reply(rcv, reply_port, (uint32_t)o, sz);
     return 1;
 }
 
+// A thread that ends wakes the one that joins it (ulock_wake), and that one frees its pthread, TSD and all, while the first
+// is still on its way back from that call or in its last one, bsdthread_terminate. XNU touches a TSD no more then, but we
+// swap it at every call. So the pages of a living thread's TSD are freed when that thread is gone, what is around them at once.
+// One word for each thread: its TSD's address, and in the low bits which of the TSD's pages are to go. No lock: threads get suspended.
+typedef struct lates { volatile LONG64 w[1022]; volatile LONG top; struct lates *volatile next; } lates;
+static lates late;
+static int vm_free_now(uint64_t addr, uint64_t size);
+static int vm_free(uint64_t addr, uint64_t size);
+static volatile LONG64 *late_add(uint64_t tsd) {
+    for (lates *c = &late;; c = c->next) {
+        for (int i = 0; i < 1022; i++)
+            if (!c->w[i] && !InterlockedCompareExchange64(&c->w[i], (LONG64)tsd, 0)) {
+                for (LONG t = c->top; t <= i; t = c->top) InterlockedCompareExchange(&c->top, i + 1, t);
+                return &c->w[i];
+            }
+        if (c->next) continue;
+        lates *n = VirtualAlloc(NULL, sizeof *n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!n) return NULL;
+        if (InterlockedCompareExchangePointer((void *volatile *)&c->next, n, NULL)) VirtualFree(n, 0, MEM_RELEASE);
+    }
+}
+#define LATE_FIRST(t) ((t) & ~0xFFFull)
+#define LATE_END(t) ((((t) & ~7ull) + TSD_SLOTS * 8 + 0xFFF) & ~0xFFFull)      // three pages at most
+static LONG64 late_bits(uint64_t t, uint64_t addr, uint64_t end) {
+    LONG64 m = 0;
+    for (uint64_t p = LATE_FIRST(t), k = 0; p < LATE_END(t); p += 0x1000, k++) if (p + 0x1000 > addr && p < end) m |= 1 << k;
+    return m;
+}
+static int late_free(uint64_t addr, uint64_t size) {   // 1: done, but for the pages a living thread's TSD is in: they go with it
+    uint64_t end = addr + size;
+    for (lates *c = &late; c; c = c->next)
+        for (int i = 0; i < c->top; i++)
+            for (;;) {
+                LONG64 w = c->w[i], m = w ? late_bits((uint64_t)w, addr, end) : 0;
+                if (!m) break;
+                if (InterlockedCompareExchange64(&c->w[i], w | m, w) != w) continue;
+                MEMORY_BASIC_INFORMATION q;
+                if (VirtualQuery((void *)addr, &q, sizeof q) && q.Type == MEM_MAPPED && !filemem_has(addr)) return 1;    // a view goes only whole: it stays (but a stack's lower part)
+                if (addr < LATE_FIRST((uint64_t)w)) vm_free(addr, LATE_FIRST((uint64_t)w) - addr);
+                if (end > LATE_END((uint64_t)w)) vm_free(LATE_END((uint64_t)w), end - LATE_END((uint64_t)w));
+                return 1;
+            }
+    return 0;
+}
+static void late_end(volatile LONG64 *at) {            // the thread is off its macOS stack and TSD
+    for (LONG64 done = 0;;) {
+        LONG64 w = *at, m = w & 7 & ~done;
+        if (m == late_bits((uint64_t)w, 0, ~0ull)) vm_free_now(LATE_FIRST((uint64_t)w), LATE_END((uint64_t)w) - LATE_FIRST((uint64_t)w));
+        else for (int k = 0; k < 3; k++) if (m & (1 << k)) vm_free_now(LATE_FIRST((uint64_t)w) + k * 0x1000, 0x1000);
+        done |= m;
+        if (InterlockedCompareExchange64(at, 0, w) == w) return;
+    }
+}
+// something new is put at a fixed address where such pages may wait: their thread is as good as gone, so for a moment we
+// wait for it. If it stays (100 ms), the pages are the new owner's: not freed later. A fork's child has no such list: it is a
+// new process, and only the forking thread is in it.
+void vm_late_wait(uint64_t addr, uint64_t size) {
+    uint64_t since = 0;
+    for (lates *c = &late; c; c = c->next)
+        for (int i = 0; i < c->top; i++)
+            for (int n = 0;; n++) {
+                LONG64 w = c->w[i];
+                if (!(w & 7) || !(w & 7 & late_bits((uint64_t)w, addr, addr + size))) break;
+                if (!since) since = GetTickCount64();
+                if (blk()->late != &c->w[i] && GetTickCount64() - since < 100) { Sleep(n < 100 ? 0 : 1); continue; }
+                if (InterlockedCompareExchange64(&c->w[i], w & ~7ll, w) == w) break;
+            }
+}
 // Windows can only release whole allocations; anything else is decommitted.
 // (Later: placeholders via VirtualAlloc2 for exact Mach VM semantics.)
-static int vm_free(uint64_t addr, uint64_t size) {
+static int vm_free_now(uint64_t addr, uint64_t size) {
     // nothing to free, as in XNU. (VirtualFree with size 0 decommits the whole region: WindowServer's reply with an
     // empty out-of-line datagram buffer, sent with "deallocate", took its live buffer away and it aborted.)
     if (!size) return 1;
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((void *)addr, &mbi, sizeof mbi) || mbi.State == MEM_FREE) return 0;
+    if (mbi.Type == MEM_MAPPED) {                          // filemem.c: malloc's region, or a stack's lower part, then what is above it
+        uint64_t low = filemem_free(addr, (size + 0xFFF) & ~0xFFFull);
+        if (low) return size <= low || vm_free(addr + low, size - low);
+        if (filemem_has(addr)) return 1;                   // a part of one: stays
+    }
     if (mbi.Type == MEM_MAPPED && bsd_fview_free(addr, size)) return 1;   // a read-only file mapping (bsd.c)
     if (mbi.Type == MEM_MAPPED && (addr == (uint64_t)mbi.AllocationBase || shared_starts(addr))) {  // a view (shm_open's mmap, shared
         shared_remove(addr);                               // memory): all of it
@@ -1153,8 +1330,11 @@ static int vm_free(uint64_t addr, uint64_t size) {
     // all of it: release. Part of it (libpthread frees a thread's stack but keeps
     // its pthread struct for the joiner, in the same allocation): decommit just that.
     if (addr == base && addr + size >= end) { mem_untrack(addr); return kept_give(base, end - base) || VirtualFree((void *)addr, 0, MEM_RELEASE); }
-    return VirtualFree((void *)addr, size, MEM_DECOMMIT);
+    if (!VirtualFree((void *)addr, size, MEM_DECOMMIT)) return 0;
+    mem_stack_gone(base);
+    return 1;
 }
+static int vm_free(uint64_t addr, uint64_t size) { return (size && late_free(addr, size)) || vm_free_now(addr, size); }
 
 // debugging: XNUWIN_MSGDUMP=1, every message sent and received, as hex and text (XPC: the keys show);
 // XNUWIN_MSGDUMP=<text>: only in processes whose command line holds the text
@@ -1435,7 +1615,7 @@ uint64_t peb_stand_in(void);
 void swap_init(swapblk *b) {
     int tls = SLOT_TLS_BASE + (int)tls_idx;
     for (int i = 0; i < TSD_SLOTS; i++) b->outside[i] = ~0ull;
-    b->outside[SLOT_KEEP_SELF] = b->outside[SLOT_KEEP_DEALLOC] = b->outside[tls] = 0;   // kept: never swapped
+    b->outside[SLOT_KEEP_SELF] = b->outside[SLOT_KEEP_TLS] = b->outside[SLOT_KEEP_DEALLOC] = b->outside[tls] = 0;   // kept: never swapped
     b->ns = 0;
 }
 void swap_track_mac(swapblk *b) {
@@ -1542,6 +1722,7 @@ static DWORD WINAPI mac_thread_main(LPVOID param) {
         // runs: libpthread reads it as the rwlock owner id, and a new thread that saw 0 there took a write lock
         // granted by the kernel (owner 0) for its own: EDEADLK, then an unlock of a lock it never held
         b->mac[-1] = GetCurrentThreadId();             // what thread_selfid returns
+        b->late = late_add((uint64_t)b->mac);          // not freed before this thread is gone (vm_free)
     }
     swap_track_mac(b);                                 // libpthread filled the new thread's tsd[]
 
@@ -1580,6 +1761,7 @@ static DWORD WINAPI mac_thread_main(LPVOID param) {
 
 static void thread_exit_finish(void *arg) {
     swapblk *b = arg;                  // now on the Windows stack, TEB is Windows-shaped
+    if (b->late) late_end(b->late);    // its TSD may go now
     if (b->free_size) vm_free(b->free_addr, b->free_size);
     sig_thread_detach(b);
     CloseHandle(b->pipe);
@@ -1633,9 +1815,13 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
     {   // signals: signal.c; files, identity, limits, sysctl: bsd.c
         int64_t v = 0; int e = 0;
         extern int psynch_syscall(swapblk *, uint32_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int *);
-        if (sig_syscall(b, n, a1, a2, a3, &v, &e) || psynch_syscall(b, n, a1, a2, a3, a4, a5, a6, &v, &e) ||
+        extern void bsd_call_begin(uint32_t, int64_t, int64_t, int64_t), bsd_call_end(void);
+        bsd_call_begin(n, a1, a2, a3);
+        int done = sig_syscall(b, n, a1, a2, a3, &v, &e) || psynch_syscall(b, n, a1, a2, a3, a4, a5, a6, &v, &e) ||
             workq_syscall(b, n, a1, a2, a3, a4, a5, a6, &v, &e) || hostcall_syscall(n, a1, a2, a3, &v, &e) ||
-            bsd_syscall(n, a1, a2, a3, a4, a5, a6, &v, &e)) {
+            bsd_syscall(n, a1, a2, a3, a4, a5, a6, &v, &e);
+        bsd_call_end();
+        if (done) {
             r.val = e ? e : v; r.err = e != 0; return r;
         }
     }
@@ -1646,7 +1832,7 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         watch_flush();                 // XNUWIN_BREAK: what ran, before it is gone
         xnuwin_at_exit();
         fflush(stdout); fflush(stderr);
-        ExitProcess((UINT)a1);
+        ExitProcess((UINT)a1 & 0xFF);  // what wait() gives; a negative one would be taken for a Windows crash code (exit(-1): 255)
     }
     case 3: case 4: {                  // read, write
         HANDLE h = fd_handle(a1);
@@ -1677,15 +1863,14 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         break;
     }
     case 116: {                        // gettimeofday(tv, tz, mach_absolute_time_out)
-        FILETIME ft;
-        GetSystemTimePreciseAsFileTime(&ft);
-        uint64_t t = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;  // 100ns since 1970
-        if (a1) { *(int64_t *)a1 = (int64_t)(t / 10000000); *(int32_t *)(a1 + 8) = (int32_t)(t % 10000000 / 10); }
+        extern uint64_t commpage_wall_time(uint64_t *);
+        uint64_t mach, t = commpage_wall_time(&mach);       // ns since 1970; the next calls read the commpage
+        if (a1) { *(int64_t *)a1 = (int64_t)(t / 1000000000); *(int32_t *)(a1 + 8) = (int32_t)(t % 1000000000 / 1000); }
         if (a2) memset((void *)a2, 0, 8);
         // mach_absolute_time as this process reads it: mach_get_times() takes it from here, and libdispatch's
         // timers count from mach_get_times. From the performance counter directly it was ahead of the process's
         // clock by up to tens of ms, and a repeating timer skipped one or two intervals at every fire.
-        if (a3) { extern uint64_t commpage_mach_time(void); *(uint64_t *)a3 = commpage_mach_time(); }
+        if (a3) *(uint64_t *)a3 = mach;
         r.val = 0;
         break;
     }
@@ -1737,6 +1922,11 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
             int e = bsd_mmap_file(a5, (uint64_t)a1, (uint64_t)a2, (int)a3, (int)a4, a6, &at);
             if (e) FAIL(e);
             r.val = (int64_t)at;
+            break;
+        }
+        extern int shreg_sim_mmap(const char *, uint64_t, uint64_t);
+        if ((a4 & 0x10) && (uint64_t)a1 >= SIM_CACHE_BASE && (uint64_t)a1 < SIM_CACHE_BASE + SIM_CACHE_SIZE && shreg_sim_mmap(NULL, (uint64_t)a1, (uint64_t)a2)) {
+            r.val = a1;                // dyld's dynamic region behind a simulator's shared cache: part of the shared region here
             break;
         }
         // MAP_ANON's fd is its tag (VM_MAKE_TAG), or -1
@@ -1863,9 +2053,11 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         }
         // AMFI's call 0x5a, amfi_check_dyld_policy_self {what the program is, where the answer goes}: what dyld may do in
         // this process: @ paths, DYLD_ variables, inserted libraries (which may be missing) and their interposing, as on a
-        // Mac whose SIP lets one debug. Unanswered, dyld allows nothing and leaves DYLD_INSERT_LIBRARIES out without a word.
+        // Mac whose SIP lets one debug, and (0x80) what a program itself says in LC_DYLD_ENVIRONMENT: Xcode takes its own newer
+        // frameworks that way. Only in a program that has such settings: with the bit in every one, no app came to the front any
+        // more (by trial). Unanswered, dyld allows nothing and leaves DYLD_INSERT_LIBRARIES out without a word.
         if (a1 && a2 == 0x5a && a3 && !strcmp((const char *)a1, "AMFI") && ((uint64_t *)a3)[1]) {
-            *(uint64_t *)((uint64_t *)a3)[1] = 0x7f; r.val = 0; break;
+            *(uint64_t *)((uint64_t *)a3)[1] = xnuwin_dyld_env ? 0xff : 0x7f; r.val = 0; break;
         }
         if (a1 && !strcmp((const char *)a1, "Sandbox")) {
             if (a2 == 2 && a3) sip_check((uint64_t *)a3);
@@ -1943,6 +2135,7 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         if (a4) return KERN_SUCCESS;   // max protection: not modelled
         extern int shreg_protect(uint64_t, uint64_t, int);
         if (shreg_protect((uint64_t)a2, (uint64_t)a3, (int)a5)) return KERN_SUCCESS;   // the shared cache's data (shreg.c)
+        if (bsd_copy_protect((uint64_t)a2, (uint64_t)a3, (int)a5)) return KERN_SUCCESS;
         if ((a5 & VM_PROT_WRITE) && bsd_fview_writable((uint64_t)a2, (uint64_t)a3) < 0) return KERN_NO_SPACE;   // a file view: private (bsd.c)
         if (!(a5 & 7)) return mem_protect_none((uint64_t)a2, (uint64_t)a3) ? KERN_INVALID_ADDRESS : KERN_SUCCESS;   // VM_PROT_NONE
         mem_commit_range((uint64_t)a2, (uint64_t)a3);   // reserved pages take no protection (mem.c)
@@ -2195,13 +2388,16 @@ static void strace_file(void) {
     while (n && fn[n - 1] != '\\') n--;
     if (n + 12 > sizeof fn) return;
     strcpy(fn + n, "strace.txt");
+    if (getenv("XNUWIN_STRACE_FILE")) {                    // the settings came from an ancestor's strace.txt: the file as it is now counts
+        _putenv_s("XNUWIN_STRACE", ""); _putenv_s("XNUWIN_STRACE_ONLY", ""); _putenv_s("XNUWIN_STRACE_DIR", ""); _putenv_s("XNUWIN_STRACE_FILE", "");
+    }
     if (getenv("XNUWIN_STRACE") || GetFileAttributesA(fn) == INVALID_FILE_ATTRIBUTES) return;
     FILE *f = fopen(fn, "r");
     if (!f) return;
     for (int i = 0; i < 3 && fgets(ln[i], sizeof ln[i], f); i++) ln[i][strcspn(ln[i], "\r\n")] = 0;
     fclose(f);
     if (!ln[0][0]) return;
-    _putenv_s("XNUWIN_STRACE", ln[0]); _putenv_s("XNUWIN_STRACE_ONLY", ln[1]); _putenv_s("XNUWIN_STRACE_DIR", ln[2]);
+    _putenv_s("XNUWIN_STRACE", ln[0]); _putenv_s("XNUWIN_STRACE_ONLY", ln[1]); _putenv_s("XNUWIN_STRACE_DIR", ln[2]); _putenv_s("XNUWIN_STRACE_FILE", "1");
 }
 static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, sysret r) {
     const char *name = cls == SYSCALL_CLASS_UNIX ? bsd_syscall_name((int)n)
@@ -2210,11 +2406,11 @@ static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_
     const char *kind = cls == SYSCALL_CLASS_UNIX ? "bsd" : cls == SYSCALL_CLASS_MACH ? "mach" : "mdep";
     char nb[16];
     if (!name) { snprintf(nb, sizeof nb, "#%u", n); name = nb; }
-    char s1[320] = "";
+    char s1[1100] = "";
     if (cls == SYSCALL_CLASS_UNIX && (n == 5 || n == 33 || n == 338 || n == 340 || n == 12 || n == 398 || n == 381))   // paths; MAC policy names
-        snprintf(s1, sizeof s1, " \"%.120s\"", (const char *)a1);
+        snprintf(s1, sizeof s1, " \"%.1024s\"", (const char *)a1);
     if (cls == SYSCALL_CLASS_UNIX && (n == 463 || n == 470 || n == 466))
-        snprintf(s1, sizeof s1, " \"%.120s\"", (const char *)a2);
+        snprintf(s1, sizeof s1, " \"%.1024s\"", (const char *)a2);
     if (cls == SYSCALL_CLASS_UNIX && (n == 4 || n == 397) && (a1 == 1 || a1 == 2) && !r.err) {   // write to stdout/stderr: the text
         const char *p = (const char *)a2;
         size_t o = 2, m = (size_t)r.val < 200 ? (size_t)r.val : 200;
@@ -2248,6 +2444,8 @@ static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_
         if (!r.err && (n != 461 || r.val > 0)) for (uint32_t i = 0; i < 100 && (n == 461 || i < b[0] / 4); i++) o += (size_t)snprintf(l + o, sizeof l - o, " %x", b[i]);
         fprintf(strace_f, "%s\n", l);
     } else if (n == 427 && !r.err) fprintf(strace_f, "    is \"%.300s\"\n", (const char *)a1);      // fsgetpath
+    else if ((n == 121 || n == 412) && (a1 == 1 || a1 == 2) && !r.err)              // writev to stdout/stderr: the text (NSLog's: a program's last words)
+        for (int i = 0; i < (int)a3; i++) { const uint64_t *v = (const uint64_t *)a2 + 2 * i; fprintf(strace_f, "    says %.*s\n", (int)(v[1] < 8000 ? v[1] : 8000), (const char *)v[0]); }
 }
 
 

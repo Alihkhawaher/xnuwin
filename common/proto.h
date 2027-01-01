@@ -10,6 +10,7 @@
 // io_connect_method's reply, in its NDR record's reserved last byte: this method (of this connection) has no effect and always
 // this answer, so the caller's loader may give it itself (kern.c, quiet_*). The loader clears the byte.
 #define XW_NDR_NOEFFECT 0x51
+#define ME_FROZEN 8        // with a memory entry's protection: see OP_MEMENTRY_NEW
 enum {
     OP_HELLO = 1,          // a[0] = thread port name made by OP_THREAD_PORT_NEW, or 0; a[1] macOS pid;
                            //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens); a[3] = the thread's Windows id
@@ -51,10 +52,13 @@ enum {
                            //   a[2] ns from now / 3 cancel (-> o[0] ns it had left, 0 if not armed); a[1] the timer
     OP_PORT_MEMBER,        // port sets: a[0] 0 insert / 1 extract / 2 move, a[1] the member, a[2] the set (move: 0, none)
     // memory entries (mach_make_memory_entry_64): shared memory as a port that holds a Windows section
-    OP_MEMENTRY_NEW,       // a[0] a section handle in the caller, a[1] size, a[2] offset in the section, a[3] max
+    OP_MEMENTRY_NEW,       // a[0] a section handle in the caller (0: an IOSurface's pixels, a[2] their address), a[1] size, a[2] offset in the section, a[3] max
                            //   protection -> o[0] name of a send right to the new memory entry
+                           //   (| ME_FROZEN: nobody writes to the section itself, other entries may have it too)
     OP_MEMENTRY_MAP,       // a[0] name of a memory entry -> o[0] its section, as a handle in the caller (the caller
                            //   closes it), o[1] size, o[2] offset in the section, o[3] max protection
+                           //   a[1] 0: the caller shares the memory with others who map it (a frozen one gets a section
+                           //   of its own first); 1: it takes a copy
     OP_IOCONNECT_MAP,      // IOKit: a[0] name of a user client connection, a[1] memory type -> o[0] the memory's section,
                            //   as a handle in the caller (the caller closes it), o[1] size, o[2] offset in the section
                            //   (64 KB aligned: the framebuffer's VRAM starts after the display header)
@@ -128,8 +132,15 @@ enum {
                            //   mapping of a file with mid -1 (data_len)
                            //   -> payload xw_srview[], o[0] slide (as OP_SR_GET)
     OP_SR_GET,             // -> payload xw_srview[] (none: no shared region yet), o[0] slide
+    OP_SR_SIM,             // payload: the Windows path of a simulator's dyld_sim_shared_cache_x86_64 -> payload xw_srview[], o[0] 0
 
 };
+
+// Where a simulator's shared cache lies here. Apple's builder and dyld_sim both have 0x7FF800000000 as a constant, and the cache cannot
+// slide; but there Windows has its DLLs. The loader gives both of them this address instead (loader/inject.c).
+#define SIM_CACHE_APPLE 0x7FF800000000ull
+#define SIM_CACHE_BASE  0x7E0000000000ull
+#define SIM_CACHE_SIZE  0x7FE000000ull
 
 // A process in OP_PROC_LIST. Times and memory are Windows's to say, by winpid (common/winproc.h).
 typedef struct {

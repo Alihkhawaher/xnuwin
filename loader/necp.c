@@ -213,6 +213,69 @@ static int action(necp_fd *n, uint32_t act, uint8_t *id, uint64_t idlen, uint8_t
     return D_EOPNOTSUPP_;
 }
 
+// ---- the routing socket ------------------------------------------------------------------------
+// socket(PF_ROUTE, SOCK_RAW): one question, RTM_GET ("which way to this address?"), and its answer to read. The simulated phone's libnetwork has
+// no NECP and asks so for the interface of every address (nw_route_get_ifindex); without it the phone was "not connected to the internet".
+// Windows routes: IPv4 goes by en0, 127/8 and ::1 by lo0, other IPv6 nowhere (ESRCH), as NECP's answer above has IPv4 only.
+#define RTM_GET_ 4
+#define RTM_GET_SILENT_ 0x11
+#define RT_HDR 92                                          // struct rt_msghdr
+typedef struct { SRWLOCK l; uint32_t len; uint8_t m[512]; } route_fd;
+int64_t route_open(int *err) {
+    HANDLE h = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    int fd = bsd_fd_new(FD_ROUTE, h, 2);                   // O_RDWR
+    if (fd < 0) { CloseHandle(h); *err = D_EMFILE; return -1; }
+    route_fd *r = calloc(1, sizeof *r);
+    InitializeSRWLock(&r->l);
+    bsd_fd(fd)->priv = r;
+    return fd;
+}
+int route_readable(const fdent *e) { const route_fd *r = (const route_fd *)e->priv; return r && r->len != 0; }
+int64_t route_write(fdent *e, const uint8_t *m, uint64_t n, int *err) {
+    route_fd *r = (route_fd *)e->priv;
+    if (!r || n < RT_HDR + 4 || n > 2048 || m[2] != 5) { *err = 22; return -1; }                   // RTM_VERSION
+    const uint8_t *dst = m + RT_HDR;
+    uint32_t dl = dst[0], pad = dl ? (dl + 3) & ~3u : 4;
+    if ((m[3] != RTM_GET_ && m[3] != RTM_GET_SILENT_) || !(m[12] & 1) || RT_HDR + pad > n || pad > 128) {   // RTA_DST first
+        VLOG("routing socket: message type %d (addresses 0x%x) not supported\n", m[3], m[12]);
+        *err = 22; return -1;
+    }
+    static const uint8_t one[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
+    int lo = dst[1] == 2 ? dst[4] == 127 : dst[1] == 30 && dl >= 24 && !memcmp(dst + 8, one, 16);
+    if (dst[1] != 2 && !lo) { *err = 3; return -1; }       // ESRCH: no route
+    AcquireSRWLockExclusive(&r->l);
+    uint8_t *a = r->m, *ifp = a + RT_HDR + pad;
+    memset(a, 0, sizeof r->m);
+    memcpy(a + 16, m + 16, 8);                             // rtm_pid, rtm_seq: how the asker knows its answer
+    a[2] = 5; a[3] = RTM_GET_;
+    uint16_t ix = lo ? 1 : IF_INDEX, all = (uint16_t)(RT_HDR + pad + 20); uint32_t mtu = lo ? 16384 : IF_MTU;
+    memcpy(a, &all, 2); memcpy(a + 4, &ix, 2);
+    a[8] = lo ? 0x45 : 0x43;                               // RTF_UP | RTF_DONE, RTF_HOST or RTF_GATEWAY
+    a[12] = 0x11;                                          // RTA_DST | RTA_IFP
+    memcpy(a + 40, &mtu, 4);                               // rtm_rmx.rmx_mtu
+    memcpy(a + RT_HDR, dst, dl);
+    ifp[0] = 20; ifp[1] = 18; memcpy(ifp + 2, &ix, 2);     // struct sockaddr_dl, AF_LINK
+    ifp[4] = lo ? 24 : 6; ifp[5] = 3; memcpy(ifp + 8, lo ? "lo0" : IF_NAME, 3);
+    r->len = all;
+    ReleaseSRWLockExclusive(&r->l);
+    return (int64_t)n;
+}
+int64_t route_read(fdent *e, uint8_t *b, uint64_t n, int *err) {
+    route_fd *r = (route_fd *)e->priv;
+    for (;;) {                                             // nothing comes by itself: an interface never goes up or down here
+        AcquireSRWLockExclusive(&r->l);
+        if (r->len) {
+            uint64_t k = r->len < n ? r->len : n;
+            memcpy(b, r->m, (size_t)k); r->len = 0;
+            ReleaseSRWLockExclusive(&r->l);
+            return (int64_t)k;
+        }
+        ReleaseSRWLockExclusive(&r->l);
+        if (e->flags & 4) { *err = 35; return -1; }        // O_NONBLOCK: EAGAIN
+        Sleep(20);
+    }
+}
+
 // 1: handled
 int necp_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err) {
     switch (n) {

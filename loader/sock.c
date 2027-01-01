@@ -654,9 +654,10 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
     (void)a6;
     switch (n) {
     case 97: {                                             // socket(domain, type, protocol)
+        if (a1 == 17 && (a2 & 0xf) == 3) { extern int64_t route_open(int *); int64_t r = route_open(err); if (r >= 0) *val = r; return 1; }   // PF_ROUTE
         wsa_init();
         int af = a1 == MAC_AF_INET ? AF_INET : a1 == MAC_AF_INET6 ? AF_INET6 : a1 == MAC_AF_UNIX ? AF_UNIX : -1;
-        if (af < 0) { *err = D_EAFNOSUPPORT; return 1; }   // PF_ROUTE, PF_SYSTEM, PF_NDRV, PF_KEY: not here
+        if (af < 0) { *err = D_EAFNOSUPPORT; return 1; }   // PF_SYSTEM, PF_NDRV, PF_KEY: not here
         if (af == AF_UNIX && a2 != SOCK_STREAM) {          // Windows' Unix sockets are streams only
             VLOG("socket(AF_UNIX, type %d): only streams here\n", (int)a2);
             *err = 43; return 1;                           // EPROTONOSUPPORT

@@ -19,6 +19,7 @@ struct sysvol {
     uint64_t aar_size;
     uint32_t *up;                      // sysvol_path: each inode index's folder (an inode index; the root: itself) and
     uint32_t *upname;                  //   its name there (a dent), made on first use; a hard link keeps one of its names
+    SRWLOCK uplock;                    // making them
 };
 
 static void fail(char *err, size_t n, const char *what, const WCHAR *path) { snprintf(err, n, "%s %ls (%lu)", what, path, GetLastError()); }
@@ -74,6 +75,8 @@ int sysvol_inode_get(sysvol *v, uint64_t id, apfs_inode *out) {
     out->id = id; out->private_id = id;
     out->size = n->size;
     out->create_ns = out->mod_ns = out->change_ns = out->access_ns = n->mtime_ns;
+    if (id == 2 && !n->mtime_ns)                           // the archive has no date for the root itself: its first folder's
+        for (uint32_t i = 0; i < n->count && !out->mod_ns; i++) out->create_ns = out->mod_ns = out->change_ns = out->access_ns = v->inodes[v->dents[n->first + i].inode].mtime_ns;
     out->uid = n->uid; out->gid = n->gid; out->nlink = n->nlink;
     out->mode = (uint16_t)n->mode;
     if ((n->mode & 0170000) == 040000) out->nlink = n->count;   // as APFS reports directories: children
@@ -140,10 +143,11 @@ uint32_t sysvol_firmlinks(sysvol *v, const char **first) {
 // the path of inode id in the volume, "" for the root, from the folders up (what fsgetpath asks); 0, or -1
 int sysvol_path(sysvol *v, uint64_t id, char *out, size_t n) {
     if (!ino(v, id) || n < 2) return -1;
+    AcquireSRWLockExclusive(&v->uplock);
     if (!v->up) {                                          // every entry's folder, once: 425,000 inodes, ~3 MB
         uint32_t ni = v->h->ninodes;
         v->up = malloc((size_t)ni * 4); v->upname = malloc((size_t)ni * 4);
-        if (!v->up || !v->upname) { free(v->up); free(v->upname); v->up = v->upname = NULL; return -1; }
+        if (!v->up || !v->upname) { free(v->up); free(v->upname); v->up = v->upname = NULL; ReleaseSRWLockExclusive(&v->uplock); return -1; }
         memset(v->up, 0xff, (size_t)ni * 4);
         v->up[0] = 0;                                      // the root (index 0, id 2)
         for (uint32_t d = 0; d < ni; d++) {
@@ -155,6 +159,7 @@ int sysvol_path(sysvol *v, uint64_t id, char *out, size_t n) {
             }
         }
     }
+    ReleaseSRWLockExclusive(&v->uplock);
     const char *parts[256];
     int np = 0;
     for (uint32_t i = (uint32_t)(id - 2); i != 0; i = v->up[i]) {

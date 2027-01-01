@@ -87,9 +87,11 @@ int inject_match_tsdclear(const uint8_t *p) {
 // one __text section: s = its bytes, at file offset foff
 static int scan_text(const uint8_t *s, uint64_t size, uint64_t foff, inject_site *out, int max, int n) {
     uint32_t imm;
+    static const uint8_t first[256] = { [0xB8] = 1, [0x49] = 1, [0x65] = 1, [0x41] = 1, [0x0F] = 1 };   // what the patterns below start with
     for (uint64_t i = 0; i + 10 <= size; i++) {
         const uint8_t *p = s + i;
         int l;
+        if (!first[*p]) continue;
         if (inject_match_syscall10(p, &imm)) { ADD(foff + i, SITE_SYSCALL10, 10); i += 9; }
         else if (i + 7 <= size && inject_match_syscall7(p, &imm)) { ADD(foff + i, SITE_SYSCALL7, 7); i += 6; }
         else if (i + 9 <= size && inject_match_gsneg(p)) { ADD(foff + i, SITE_GSNEG, 9); i += 8; }

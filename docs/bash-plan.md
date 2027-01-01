@@ -65,7 +65,7 @@ Every step gets a scripted test that compares output with the same command on th
   - `/dev/tty` and stdio map to the console.
   - The home folder mapping is configurable.
 - **Console:** `ioctl` `TIOCGWINSZ`/`TIOCGETA`, so `isatty` works and the window size is right. The console runs in VT mode.
-- **Time:** `gettimeofday` fallback, `mach_timebase_info`.
+- **Time:** `gettimeofday` (the syscall, and the commpage's block for the next second), `mach_timebase_info`.
 - **User lookups:** `getpwuid` goes to opendirectoryd over XPC. Unknown services must fail cleanly (bootstrap lookup error), so `ls -l` prints numeric ids instead of hanging.
 
 ### D. Processes, for steps 6–7

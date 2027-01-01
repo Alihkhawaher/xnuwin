@@ -26,6 +26,7 @@ typedef struct {
     uint64_t total;                     // bytes decoded so far
     HANDLE out;                         // each decoded chunk is appended here (the archive), if set
     chunk *q; int nq, first, used, end; // the chunks being decoded ahead of the reader; end: what the source said (1, -1)
+    int part; uint64_t left;            // part: the source is a piece of a file, so many bytes of it are left
 } pstream;
 
 static int raw_read(HANDLE h, void *p, DWORD n) {
@@ -56,15 +57,17 @@ static void grow(uint8_t **b, size_t *cap, size_t n) { if (n > *cap) { free(*b);
 static int ps_read(pstream *s, uint8_t **in, size_t *icap, size_t *c, size_t *u) {   // a chunk as it is packed: 0, 1 at the end, -1
     for (;;) {
         uint8_t ch[16];
+        if (s->part && s->left < 16) return s->left ? -1 : 1;
         if (s->h && !raw_read(s->h, ch, 16)) {
             uint64_t un = rbe64(ch), cn = rbe64(ch + 8);
             if (un > (1u << 30) || cn > (1u << 30)) return -1;
+            if (s->part) { if (cn > s->left - 16) return -1; s->left -= 16 + cn; }
             grow(in, icap, cn);
             if (!*in || raw_read(s->h, *in, (DWORD)cn)) return -1;
             *c = cn; *u = un;
             return 0;
         }
-        if (!s->zip) return 1;                            // a single source: done
+        if (!s->zip) return s->part ? -1 : 1;                            // a single source: done
         int r = ps_source(s);
         if (r) return r;
     }
@@ -82,7 +85,7 @@ static int ps_fill(pstream *s) {                          // the next chunk: 0, 
     if (!s->q) {                                          // the payload: as many at once as there are processors
         SYSTEM_INFO si;
         GetSystemInfo(&si);
-        s->nq = !s->zip ? 1 : si.dwNumberOfProcessors < AHEAD ? (int)si.dwNumberOfProcessors : AHEAD;
+        s->nq = !s->zip && !s->part ? 1 : si.dwNumberOfProcessors < AHEAD ? (int)si.dwNumberOfProcessors : AHEAD;
         if (!(s->q = calloc((size_t)s->nq, sizeof *s->q))) return -1;
     }
     while (!s->end && s->used < s->nq) {
@@ -490,4 +493,17 @@ int system_extract(const WCHAR *zip, const WCHAR *root, const WCHAR *tmp) {
     SAY("  data volume: %d files from System/Library/Templates/Data\n", copied);
     SAY("system volume done in %lu s: %ls\n", (GetTickCount() - t0) / 1000, sysdir);
     return 0;
+}
+
+// ---- a pbzx that lies in another file (Content in Apple's .xip), from stdin, decoded to stdout -------------------
+int pbzx_out(uint64_t off, uint64_t len) {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    LARGE_INTEGER to = { .QuadPart = (LONGLONG)off };
+    uint8_t hdr[12];
+    if (!SetFilePointerEx(h, to, NULL, FILE_BEGIN)) FAIL("cannot read the file (%lu)\n", GetLastError());
+    if (len < 12 || raw_read(h, hdr, 12) || memcmp(hdr, "pbzx", 4)) FAIL("no pbzx there\n");
+    pstream s = { .h = h, .out = GetStdHandle(STD_OUTPUT_HANDLE), .part = 1, .left = len - 12 };
+    int r;
+    while (!(r = ps_fill(&s))) {}
+    return r < 0 ? -1 : 0;
 }

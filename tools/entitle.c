@@ -1,5 +1,5 @@
-// entitle <mach-o> <entitlement>...: adds boolean entitlements (each set to true) to a program's code signature,
-// in place. Built and run on the build machine (build.sh), not on macOS.
+// entitle <mach-o> <entitlement>[=<string>]...: adds entitlements (each set to true, or to a list with that one string)
+// to a program's code signature, in place. Built and run on the build machine (build.sh), not on macOS.
 //
 // The program must be linked with an ad-hoc signature (ld64.lld -adhoc_codesign), which lld puts at the end of the
 // file. The signature's SuperBlob gets two more blobs, as Apple's codesign writes them: the entitlements as an XML
@@ -34,7 +34,7 @@ static void der(uint8_t **out, size_t *n, uint8_t tag, const uint8_t *c, size_t 
 static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: entitle <mach-o> <entitlement>...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: entitle <mach-o> <entitlement>[=<string>]...\n"); return 2; }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     fseek(f, 0, SEEK_END); size_t fsz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
@@ -68,7 +68,9 @@ int main(int argc, char **argv) {
                        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
     xml = malloc(strlen(head)); memcpy(xml, head, strlen(head)); xn = strlen(head);
     for (int i = 0; i < nk; i++) {
-        int n = snprintf(line, sizeof line, "\t<key>%s</key>\n\t<true/>\n", keys[i]);
+        char *eq = strchr(keys[i], '='); int kl = eq ? (int)(eq - keys[i]) : (int)strlen(keys[i]);
+        int n = eq ? snprintf(line, sizeof line, "\t<key>%.*s</key>\n\t<array>\n\t\t<string>%s</string>\n\t</array>\n", kl, keys[i], eq + 1)
+                   : snprintf(line, sizeof line, "\t<key>%s</key>\n\t<true/>\n", keys[i]);
         xml = realloc(xml, xn + n); memcpy(xml + xn, line, n); xn += n;
     }
     const char *tail = "</dict>\n</plist>\n";
@@ -78,8 +80,12 @@ int main(int argc, char **argv) {
     for (int i = 0; i < nk; i++) {
         uint8_t *kv = NULL; size_t kn = 0;
         static const uint8_t yes[] = { 0xff };
-        der(&kv, &kn, 0x0c, (const uint8_t *)keys[i], strlen(keys[i]));   // UTF8String
-        der(&kv, &kn, 0x01, yes, 1);                                       // BOOLEAN true
+        const char *eq = strchr(keys[i], '=');
+        der(&kv, &kn, 0x0c, (const uint8_t *)keys[i], eq ? (size_t)(eq - keys[i]) : strlen(keys[i]));   // UTF8String
+        if (eq) {                                                          // SEQUENCE of one UTF8String
+            uint8_t *l = NULL; size_t ln = 0;
+            der(&l, &ln, 0x0c, (const uint8_t *)eq + 1, strlen(eq + 1)); der(&kv, &kn, 0x30, l, ln); free(l);
+        } else der(&kv, &kn, 0x01, yes, 1);                                // BOOLEAN true
         der(&dict, &dn, 0x30, kv, kn);                                     // SEQUENCE
         free(kv);
     }

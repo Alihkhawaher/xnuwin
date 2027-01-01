@@ -458,6 +458,8 @@ int main(int argc, char **argv) {
     const char *cmd = i < argc ? argv[i] : "";
     if (!strcmp(cmd, "dmg") && argc - i == 4 && !strcmp(argv[i + 3], "-")) say_to = stderr;   // stdout is the file
     if (!strcmp(cmd, "dmg") && argc - i == 4) return dmg_extract(full(argv[i + 1]), argv[i + 2], strcmp(argv[i + 3], "-") ? full(argv[i + 3]) : L"-") ? 1 : 0;
+    if (!strcmp(cmd, "dmgapps") && (argc - i == 2 || argc - i == 3)) return dmg_apps(argv[i + 1], argc - i == 3 ? argv[i + 2] : NULL) ? 1 : 0;
+    if (!strcmp(cmd, "pbzx") && argc - i == 3) return pbzx_out(_strtoui64(argv[i + 1], NULL, 10), _strtoui64(argv[i + 2], NULL, 10)) ? 1 : 0;
     if (!strcmp(cmd, "apfs") && argc - i == 3) return apfs_extract(argv[i + 1], full(argv[i + 2])) ? 1 : 0;
     if (!strcmp(cmd, "unzip") && argc - i >= 4) {              // each into <dir>, by its own name
         for (int k = i + 3; k < argc; k++) {
@@ -474,6 +476,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "system") && argc - i == 4) return system_extract(full(argv[i + 1]), full(argv[i + 2]), full(argv[i + 3])) ? 1 : 0;
     fprintf(stderr, "usage: xnuwin-setup [-v] dmg <image.dmg> <suffix> <out, or - for stdout>\n"
                     "       xnuwin-setup [-v] apfs <image> <dir>\n"
+                    "       xnuwin-setup dmgapps <temp file>    (the apps of the disk image on stdin, to stdout: setup/dmg.c)\n"
+                    "       xnuwin-setup pbzx <offset> <length>    (of the file on stdin, decoded to stdout)\n"
                     "       xnuwin-setup [-v] unzip <update.zip> <dir> <member> ...\n"
                     "       xnuwin-setup [-v] system <update.zip> <root> <tmp>\n");
     return 2;

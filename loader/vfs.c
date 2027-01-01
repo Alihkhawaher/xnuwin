@@ -171,11 +171,9 @@ void bsd_folders_made(void);
 static DWORD ntfs_attr(const char *mac) {
     if (bsd_known_missing(mac)) return INVALID_FILE_ATTRIBUTES;      // most of macOS's own files: only in the archive
     char wp[LD_PATH];
-    WCHAR w[LD_PATH + 8];
+    extern DWORD win_attr_raw(const char *);
     bsd_win_path(mac, wp, sizeof wp);
-    wcscpy(w, L"\\\\?\\");
-    MultiByteToWideChar(CP_UTF8, 0, wp, -1, w + 4, LD_PATH);
-    return GetFileAttributesW(w);
+    return win_attr_raw(wp);
 }
 static int ntfs_mkdirs(const char *mac, int self) {     // the folders above mac (and mac itself, if self)
     char p[LD_PATH], wp[LD_PATH];
@@ -244,15 +242,17 @@ static int link_target_next(const char *pre, const char *tgt, const char *rest, 
     }
     return 1;
 }
+// Returns how many links it followed.
 static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) {
     extern int bsd_ntfs_link(const char *mac, char *out, size_t n);
     extern int bsd_shim_link(const char *mac, char *out, size_t n);
     extern int bsd_shim_links_root(void);
-    extern const char *bsd_mid_links(const char *p, char *out, size_t n);
+    extern const char *bsd_mid_links(const char *p, char *out, size_t n, int *followed);
+    int links;
     char pre[LD_PATH], tgt[LD_PATH];
     // xnuwin's own links (setup's, and those made with ln -s): one rewrite, then the path
-    const char *q = bsd_mid_links(path, pre, sizeof pre);
-    if (q != path) { snprintf(next, n, "%s", q); return 1; }
+    const char *q = bsd_mid_links(path, pre, sizeof pre, &links);
+    if (q != path) { snprintf(next, n, "%s", q); return links; }
     if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
     if (bsd_shim_links_root()) return 0;   // no Windows symlinks in this root
     DWORD at = ntfs_attr(path);
@@ -338,7 +338,11 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     extern int bsd_vol_path(const char *p, char *out, size_t n);
     if (a[0] == '/' && a[1] == '.' && a[2] == 'v' && bsd_vol_path(a, cur, sizeof cur)) r->redirected = 1;   // by its number
     else snprintf(cur, sizeof cur, "%s", a);
-    for (int hop = 0; hop < 32; hop++) {
+    // At most 32 links in one path, wherever they are in it, as XNU (MAXSYMLINKS); then ELOOP. Only the rounds here were counted,
+    // each with up to 16 links: Apple's SDK has a link to its own folder (Ruby.framework's Headers/ruby/ruby -> "."), and what
+    // walks into links (clang-stat-cache) went down it for ever, every step dearer than the one before.
+    for (int links = 0, k; links <= 32; links += k) {
+        k = 1;
         normalize(cur, r->path, sizeof r->path);
         // /System/Cryptexes/OS and /App are links into Preboot in the system volume: known, so not asked for each time
         if (sys_dev() && !strncmp(r->path, "/System/Cryptexes/", 18)) {
@@ -351,19 +355,20 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
         }
         const char *rel;
         if (!(r->mid = find_mount(r->path, &rel))) {      // NTFS's (the data volume's folders)
-            if (ntfs_link_on_way(r->path, follow, cur, sizeof cur)) { r->redirected = 1; continue; }
+            if ((k = ntfs_link_on_way(r->path, follow, cur, sizeof cur))) { r->redirected = 1; continue; }
             return 0;
         }
         char point[8] = "";
         r->root = !mount_point(r->mid, point, sizeof point) && !strcmp(point, "/");
         if (r->root) {                                     // the overlay: NTFS's files hide the archive's
-            if (ntfs_link_on_way(r->path, follow, cur, sizeof cur)) { r->redirected = 1; continue; }
+            if ((k = ntfs_link_on_way(r->path, follow, cur, sizeof cur))) { r->redirected = 1; continue; }
             DWORD at = ntfs_attr(r->path);
             if (at != INVALID_FILE_ATTRIBUTES && (!(at & FILE_ATTRIBUTE_DIRECTORY) || (at & FILE_ATTRIBUTE_REPARSE_POINT))) {
                 r->mid = 0; r->root = 0;
                 return 0;
             }
         }
+        k = 1;
         int64_t ret = lookup(r->mid, rel, follow, &r->st, cur, sizeof cur);
         if (ret == XW_REDIRECT) { r->redirected = 1; continue; }
         r->err = (int)ret;
@@ -373,6 +378,7 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
         }
         return 1;
     }
+    r->root = 0;
     r->err = D_ELOOP;
     return 1;
 }
@@ -559,6 +565,7 @@ static int dir_load(vnode *vn, const char *mac) {
     do {
         char name[512];
         int nl = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL) - 1;
+        if (nl > 0) nl = (int)bsd_names_mac(name);
         if (nl <= 0 || !strcmp(name, ".") || !strcmp(name, "..") || (mac[1] == 0 && name[0] == '.')) continue;
         int dup = 0;
         const char *en;

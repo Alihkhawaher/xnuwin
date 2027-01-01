@@ -248,7 +248,9 @@ static const struct { const char *cls, *super, *bundle; } io_classes[] = {
     { "IOPlatformExpertDevice", "IOService", "com.apple.kernel" },
     { "IOPlatformExpert", "IOService", "com.apple.kernel" },
     { "IOStorage", "IOService", "com.apple.iokit.IOStorageFamily" },
+    { "IOBlockStorageDevice", "IOService", "com.apple.iokit.IOStorageFamily" },
     { "IOMedia", "IOStorage", "com.apple.iokit.IOStorageFamily" },
+    { "AppleAPFSVolume", "IOMedia", "com.apple.filesystems.apfs" },
     { "IOUserClient", "IOService", "com.apple.kernel" },
     { "IOHIDSystem", "IOService", "com.apple.iokit.IOHIDFamily" },
     { "IOPCIDevice", "IOService", "com.apple.iokit.IOPCIFamily" },
@@ -292,7 +294,7 @@ typedef struct ionode {
 } ionode;
 typedef struct { ionode **list; int n, pos; } ioiter;
 
-static ionode *io_root, *io_resources, *io_platform, *io_media_model, *io_pmroot;
+static ionode *io_root, *io_resources, *io_platform, *io_storage, *io_media_model, *io_pmroot;
 static port *io_main_port;
 static uint64_t io_next_id = 0x100000100;
 
@@ -438,7 +440,16 @@ static void io_init(void) {
     iv_add(hp, "HIDIdleTime", iv_num(0, 64));
     iv_add(hp, "HIDAutoDimThreshold", iv_num(300000000000ull, 64));
     iv_add(hid->props, "HIDParameters", hp);
-    ionode *media = io_media_model = io_add(pe, "IOMedia", "xnuwin root", NULL);   // / without a system volume (device 0x1000001)
+    // the drive the volumes are on. diskarbitrationd makes a disk only of a medium with an IOBlockStorageDevice and an IOMediaIcon above
+    // it ("unable to create disk" else, and then CacheDelete, diskutil info... know no volume); the volumes are mounted here already
+    ionode *drive = io_storage = io_add(pe, "IOBlockStorageDevice", "xnuwin storage", NULL);
+    ioval *icon = iv_new(IV_DICT), *dc = iv_new(IV_DICT), *drivepc = iv_new(IV_DICT);
+    iv_add(icon, "CFBundleIdentifier", iv_str("com.apple.iokit.IOStorageFamily")); iv_add(icon, "IOBundleResourceFile", iv_str("Internal.icns"));
+    iv_add(dc, "Product Name", iv_str("xnuwin disk")); iv_add(dc, "Medium Type", iv_str("Solid State"));
+    iv_add(drivepc, "Physical Interconnect", iv_str("PCI-Express")); iv_add(drivepc, "Physical Interconnect Location", iv_str("Internal"));
+    iv_add(drive->props, "IOMediaIcon", icon); iv_add(drive->props, "Device Characteristics", dc);
+    iv_add(drive->props, "Protocol Characteristics", drivepc); iv_add(drive->props, "autodiskmount", iv_bool(0));
+    ionode *media = io_media_model = io_add(drive, "IOMedia", "xnuwin root", NULL);   // / without a system volume (device 0x1000001)
     iv_add(media->props, "BSD Name", iv_str("disk1s1"));
     iv_add(media->props, "BSD Major", iv_num(1, 32));
     iv_add(media->props, "BSD Minor", iv_num(1, 32));
@@ -454,7 +465,9 @@ static void io_init(void) {
     iv_add(media->props, "Size", iv_num(500ull << 30, 64));
     iv_add(media->props, "Preferred Block Size", iv_num(4096, 64));
     iv_add(media->props, "UUID", iv_str("564E5749-4E00-4000-8000-524F4F543031"));
-    ionode *data = io_add(pe, "IOMedia", "xnuwin data", NULL);    // the Data volume (/System/Volumes/Data): the root folder
+    // the Data volume (/System/Volumes/Data): the root folder. It is hidden from the Finder, as on every Mac: CacheDelete takes such a
+    // volume only if its role is Data (else "Bad volume"), and Photos imports nothing when it cannot have space freed there
+    ionode *data = io_add(drive, "AppleAPFSVolume", "Data", NULL);          // (an APFS volume's entry is called as the volume)
     ioval *dpc = iv_new(IV_DICT);
     iv_add(dpc, "Physical Interconnect", iv_str("PCI-Express"));
     iv_add(dpc, "Physical Interconnect Location", iv_str("Internal"));
@@ -464,12 +477,14 @@ static void io_init(void) {
     iv_add(data->props, "BSD Minor", iv_num(2, 32));
     iv_add(data->props, "UUID", iv_str("564E5749-4E00-4000-8000-444154413031"));
     iv_add(data->props, "Protocol Characteristics", dpc);
-    ionode *preboot = io_add(pe, "IOMedia", "xnuwin preboot", NULL);   // the Preboot volume (/System/Volumes/Preboot): empty
+    ionode *preboot = io_add(drive, "IOMedia", "xnuwin preboot", NULL);   // the Preboot volume (/System/Volumes/Preboot): empty
     for (int i = 0; i < data->props->cnt; i++) if (strcmp(data->props->keys[i], "BSD Name") && strcmp(data->props->keys[i], "BSD Minor") &&
                                                    strcmp(data->props->keys[i], "UUID")) iv_add(preboot->props, data->props->keys[i], iv_copy(data->props->v[i]));
     iv_add(preboot->props, "BSD Name", iv_str("disk1s3"));
     iv_add(preboot->props, "BSD Minor", iv_num(3, 32));
     iv_add(preboot->props, "UUID", iv_str("564E5749-4E00-4000-8000-505245423031"));
+    ioval *role = iv_new(IV_ARRAY); iv_add(role, NULL, iv_str("Data"));      // (after Preboot took over the others)
+    iv_add(data->props, "Role", role); iv_add(data->props, "RoleValue", iv_num(0x40, 32));
     ioval *pc = iv_new(IV_DICT);                                   // what its storage device says of itself
     iv_add(pc, "Physical Interconnect", iv_str("PCI-Express"));
     iv_add(pc, "Physical Interconnect Location", iv_str("Internal"));
@@ -491,9 +506,10 @@ static void io_sync_disks(void) {
         io_disk_ids[io_ndisks++] = id;
         char bsd[32], nm[160], uuid[40];
         snprintf(bsd, sizeof bsd, "disk2s%d", id);
-        snprintf(nm, sizeof nm, "%s", !strcmp(mt->m[i].point, "/") ? "xnuwin system" : mt->m[i].point);
+        snprintf(nm, sizeof nm, "%s", !strcmp(mt->m[i].point, "/") ? "Macintosh HD" : mt->m[i].point);
         snprintf(uuid, sizeof uuid, "564E5749-4E00-4000-8000-4D4E54%06X", id);
-        ionode *d = io_add(io_platform, "IOMedia", nm, NULL);
+        int sys = !strcmp(mt->m[i].point, "/");               // named as on a Mac: diskarbitrationd links /Volumes/<name> to / ("Untitled" without one)
+        ionode *d = io_add(io_storage, sys ? "AppleAPFSVolume" : "IOMedia", nm, NULL);
         for (int k = 0; k < io_media_model->props->cnt; k++) iv_add(d->props, io_media_model->props->keys[k], iv_copy(io_media_model->props->v[k]));
         iv_add(d->props, "BSD Name", iv_str(bsd));
         iv_add(d->props, "BSD Major", iv_num(2, 32));
@@ -501,6 +517,10 @@ static void io_sync_disks(void) {
         iv_add(d->props, "BSD Unit", iv_num(2, 32));
         iv_add(d->props, "UUID", iv_str(uuid));
         iv_add(d->props, "Writable", iv_bool(0));                  // mounts are read-only images
+        if (sys) {
+            ioval *role = iv_new(IV_ARRAY); iv_add(role, NULL, iv_str("System"));
+            iv_add(d->props, "Role", role); iv_add(d->props, "RoleValue", iv_num(1, 32));
+        }
     }
 }
 
@@ -750,9 +770,30 @@ typedef struct {                       // one io_connect_method call
     const uint8_t *iin; uint32_t niin;
     uint64_t sout[16]; uint32_t nsout, maxsout;
     uint8_t iout[4096]; uint32_t niout, maxiout;
+    uint64_t ool, maxool, nool;        // a structure of more than 4096 bytes: where the caller wants it in its memory (io_out writes it there)
+    uint8_t *big;                      // ... and one it sends: read from there (iin is this)
     port *wake;                        // io_connect_async_method: where a later completion goes
     int noeffect;                      // this method does nothing here, whatever its input: the caller may answer it itself from now on
 } iocall;
+
+// Structures of more than 4096 bytes stay in the caller's memory (ool_input, ool_output): read there before, written there by the method
+static int io_big_in(ioconn *cn, iocall *c, uint64_t at, uint64_t n) {
+    SIZE_T got = 0;
+    if (!n) return 1;
+    if (n > (16u << 20) || !cn->owner || !cn->owner->proc || !(c->big = malloc((size_t)n))) return 0;
+    if (!ReadProcessMemory(cn->owner->proc, (void *)(uintptr_t)at, c->big, (SIZE_T)n, &got) || got != n) { free(c->big); c->big = NULL; return 0; }
+    c->iin = c->big; c->niin = (uint32_t)n;
+    return 1;
+}
+static int32_t io_out(ioconn *cn, iocall *c, const void *p, uint32_t n) {
+    if (n <= c->maxiout && n <= sizeof c->iout) { memcpy(c->iout, p, n); c->niout = n; return 0; }
+    if (n > c->maxool) return (int32_t)0xE00002DB;        // kIOReturnNoSpace
+    HANDLE t = cn->owner ? cn->owner->proc : NULL; void *at = (void *)(uintptr_t)c->ool; SIZE_T did = 0;
+    // (memory of the caller's it hasn't touched yet is only reserved in Windows)
+    if (!t || (!WriteProcessMemory(t, at, p, n, &did) && !(VirtualAllocEx(t, at, n, MEM_COMMIT, PAGE_READWRITE) && WriteProcessMemory(t, at, p, n, &did)))) return (int32_t)0xE00002C8;        // kIOReturnVMError
+    c->nool = n;
+    return 0;
+}
 
 // IOHIDSystem's shared memory (IOHIDShared.h, laid out by clang from Apple's headers for x86_64):
 // EvOffsets (8 bytes), then EvGlobals (23264 bytes) with the low-level event queue at 224, 240
@@ -963,16 +1004,18 @@ static kmsg *io_connect_server(port *kp, kmsg *m, int id) {
         c.sel = mc_u32(&q);
         c.sin = (const uint64_t *)mc_array(&q, 8, &c.nsin);
         c.iin = mc_array(&q, 1, &c.niin);
-        mc_u64(&q); mc_u64(&q);                                      // ool_input, ool_input_size: none used yet
+        uint64_t bigat = mc_u64(&q), bign = mc_u64(&q);              // ool_input, ool_input_size
         c.maxiout = mc_u32(&q); c.maxsout = mc_u32(&q);
-        if (q.bad || c.nsin > 16) return io_reply(id, kIOReturnBadArgument);
+        c.ool = mc_u64(&q); c.maxool = mc_u64(&q);
+        if (q.bad || c.nsin > 16 || !io_big_in(cn, &c, bigat, bign)) return io_reply(id, kIOReturnBadArgument);
         int32_t kr = io_methods(cn->svc, cn->type)(cn, &c);
+        free(c.big);
         if (c.niout > c.maxiout) c.niout = c.maxiout;
         if (c.nsout > c.maxsout) c.nsout = c.maxsout;
         kmsg *r = io_reply(id, kr);
         io_put_u32(r, c.niout); io_put(r, c.iout, c.niout);
         io_put_u32(r, c.nsout); io_put(r, c.sout, c.nsout * 8);
-        io_put_u64(r, 0);                                            // ool_output_size
+        io_put_u64(r, c.nool);                                       // ool_output_size
         if (c.noeffect && !kr) r->data[24 + 7] = XW_NDR_NOEFFECT;    // (the NDR record's last byte, reserved)
         return r;
     }
@@ -988,17 +1031,19 @@ static kmsg *io_connect_server(port *kp, kmsg *m, int id) {
         c.sel = mc_u32(&q);
         c.sin = (const uint64_t *)mc_array(&q, 8, &c.nsin);
         c.iin = mc_array(&q, 1, &c.niin);
-        mc_u64(&q); mc_u64(&q);                                      // ool_input, ool_input_size: none used yet
+        uint64_t bigat = mc_u64(&q), bign = mc_u64(&q);              // ool_input, ool_input_size
         c.maxiout = mc_u32(&q); c.maxsout = mc_u32(&q);
-        if (q.bad || c.nsin > 16) return io_reply(id, kIOReturnBadArgument);
+        c.ool = mc_u64(&q); c.maxool = mc_u64(&q);
+        if (q.bad || c.nsin > 16 || !io_big_in(cn, &c, bigat, bign)) return io_reply(id, kIOReturnBadArgument);
         c.wake = m->nrights ? m->rights[0].p : NULL;
         int32_t kr = io_methods(cn->svc, cn->type)(cn, &c);
+        free(c.big);
         if (c.niout > c.maxiout) c.niout = c.maxiout;
         if (c.nsout > c.maxsout) c.nsout = c.maxsout;
         kmsg *r = io_reply(id, kr);
         io_put_u32(r, c.niout); io_put(r, c.iout, c.niout);
         io_put_u32(r, c.nsout); io_put(r, c.sout, c.nsout * 8);
-        io_put_u64(r, 0);                                            // ool_output_size
+        io_put_u64(r, c.nool);                                       // ool_output_size
         return r;
     }
     if (id == 2867) {                                                // io_connect_set_notification_port_64
@@ -1051,7 +1096,12 @@ static kmsg *iokit_server(task *t, port *kp, kmsg *m) {
         ionode *from = id == 2806 ? io_root : n;
         if (!from) return io_reply(id, kIOReturnBadArgument);
         ionode **list = NULL; int cnt = 0, cap = 0;
-        if (id == 2814) { if (from->parent) { list = malloc(sizeof *list); list[cnt++] = from->parent; } }
+        if (id == 2814 || (options & 2)) {                           // kIORegistryIterateParents: the parent; recursively (1): all above
+            for (ionode *p = from->parent; p; p = id != 2814 && (options & 1) ? p->parent : NULL) {
+                if (cnt == cap) { cap = cap ? cap * 2 : 8; list = realloc(list, cap * sizeof *list); }
+                list[cnt++] = p;
+            }
+        }
         else if (id == 2813 || !(options & 1)) {                     // children (kIORegistryIterateRecursively: all below)
             for (ionode *k = from->kids; k; k = k->next) { if (cnt == cap) { cap = cap ? cap * 2 : 8; list = realloc(list, cap * sizeof *list); } list[cnt++] = k; }
         } else {
@@ -1108,6 +1158,16 @@ static kmsg *iokit_server(task *t, port *kp, kmsg *m) {
         mc_cstr(&c, name, sizeof name);
         VLOG("iokit: %s (%s) conforms to %s? %d\n", n->name, n->cls, name, io_conforms(n->cls, name));
         kmsg *r = io_reply(id, 0); io_put_u32(r, io_conforms(n->cls, name)); return r;
+    }
+    case 2844: case 2858: {                                          // io_service_match_property_table[_ool]: does this entry match?
+        // (diskarbitrationd asks it of each file system for each disk, and probes with none when it fails)
+        char xml[4096] = "";
+        if (id == 2844) mc_cstr(&c, xml, sizeof xml);
+        ioval *want = id == 2844 ? c.bad ? NULL : xml_parse(xml, strlen(xml)) : m->nool ? xml_parse((const char *)m->ool[0], m->oolsz[0]) : NULL;
+        if (!want) return io_reply(id, kIOReturnBadArgument);
+        kmsg *r = io_reply(id, 0);
+        if (id == 2858) io_put_u32(r, 0);                            // the result, before the answer
+        io_put_u32(r, io_match(n, want)); iv_free(want); return r;
     }
     case 2810: case 2843: {                                          // get_name, get_name_in_plane
         kmsg *r = io_reply(id, 0); io_put_cstr(r, n->name, 128); return r;

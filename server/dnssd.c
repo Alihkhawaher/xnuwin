@@ -8,7 +8,8 @@
 // data length, flags, operation, the client's 8-byte context, an index; numbers big-endian) and its data; the
 // daemon answers a 4-byte error code, then reply messages with the same header, each carrying flags, interface,
 // error and the operation's fields. Served: getaddrinfo (addrinfo_request) and A/AAAA queries (query_request);
-// anything else gets kDNSServiceErr_Unsupported, logged with -v.
+// anything else gets kDNSServiceErr_Unsupported, logged with -v. Looking for services on the network, and announcing one, is taken and
+// stays without an answer, as on a network with nothing on it: refused, sharingd, rapportd and AirPlay asked again without a pause.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -25,7 +26,7 @@ static int dnssd_verbose;
 typedef struct { ADDRESS_FAMILY sun_family; char sun_path[108]; } win_sockaddr_un;   // afunix.h
 
 enum {
-    connection_request = 1, query_request = 8, connection_delegate_request = 19, getproperty_request = 13, addrinfo_request = 15, getpid_request = 17,
+    connection_request = 1, reg_service_request = 5, browse_request = 6, resolve_request = 7, query_request = 8, connection_delegate_request = 19, getproperty_request = 13, addrinfo_request = 15, getpid_request = 17,
     cancel_request = 63,
     query_reply_op = 68, getproperty_reply_op = 70, addrinfo_reply_op = 72,
 };
@@ -200,6 +201,10 @@ static DWORD WINAPI client_main(LPVOID p) {
             }
             break;
         }
+        case browse_request: case resolve_request: case reg_service_request:
+            VLOG("operation %u: taken, nothing found\n", op);
+            alive = SEND_ERR(ok0);
+            break;
         case cancel_request: break;
         default:
             LOG("operation %u (flags 0x%x, %u bytes): not served\n", op, ipcf, datalen);

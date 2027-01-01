@@ -28,6 +28,8 @@
 int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 
 #define FORK_MAGIC 0x4B524F46u          // "FORK"
+#define FORK_AGAIN 0x5EF0A6A1u           // exit code of a child that did not get the parent's addresses
+#define FORK_TRIES 8
 #define MAX_FORK_FDS 2560               // MAX_FDS (bsd.h)
 
 typedef struct {
@@ -44,6 +46,8 @@ typedef struct {
     uint64_t ready_event;               // inheritable
     CONTEXT ctx;                        // macOS registers at the fork trap
     uint64_t stack_lo, stack_hi;        // macOS main stack
+    int tries, taken;                   // children that may still give up (fork_child_reserve); regions this one did not get
+    uint64_t teb_lo, teb_hi;            // the forking thread's: the child goes on on it
     uint64_t tsd_ptr;
     uint64_t tsd[TSD_SLOTS];
     uint8_t preg[256];
@@ -51,7 +55,7 @@ typedef struct {
     int nmaps;
     fork_fmap maps[2048];               // which file is mapped where (crash reports)
     int nfviews;
-    fork_fview fviews[512];             // read-only file views: mapped again in the child, first
+    fork_fview fviews[FORK_FVIEWS];             // read-only file views: mapped again in the child, first
     char cwd[1024], tcwd[1024];        // the process's, and the forking thread's own: the child starts there
     int nregions;
     mregion regions[MEM_MAX_REGIONS];
@@ -70,23 +74,47 @@ static int run_cmp(const void *x, const void *y) {
     uint64_t a = ((const frun *)x)->addr, b = ((const frun *)y)->addr;
     return a < b ? -1 : a > b;
 }
-static frun *dirty_runs(const mregion *r, int n, uint8_t *listed, uint64_t *nruns) {
+static frun *dirty_runs(const mregion *r, int n, uint64_t rsp, uint8_t *listed, uint64_t *nruns) {
     uint64_t cap = 1024, cnt = 0;
     frun *runs = malloc(sizeof *runs * cap);
     for (int k = 0; k < n; k++) {
         listed[k] = 0;
         uint64_t pages = r[k].size >> 12;
         if (!pages || r[k].kind == MR_CODE) continue;
+        // a stack's part in a file: of the forking thread's what is in use; of the others', which the child does not
+        // have, what is in RAM
+        int file = r[k].kind == MR_STACKFILE || r[k].kind == MR_HEAPFILE, mine = file && rsp >= r[k].addr && rsp < r[k].addr + r[k].size;
         uint8_t *bits = calloc(pages, 1);
         void **ww = malloc(sizeof *ww * pages);
         ULONG_PTR c = pages;
         DWORD gran = 0;
-        if (GetWriteWatch(0, (void *)r[k].addr, r[k].size, ww, &c, &gran) == 0 && gran == 0x1000) {
+        if (file) { c = 0; gran = 0x1000; }
+        if (file || GetWriteWatch(0, (void *)r[k].addr, r[k].size, ww, &c, &gran) == 0 && gran == 0x1000) {
             listed[k] = 1;
             for (ULONG_PTR i = 0; i < c; i++) bits[((uint64_t)ww[i] - r[k].addr) >> 12] = 1;
             PSAPI_WORKING_SET_EX_INFORMATION *ws = malloc(sizeof *ws * pages);
             for (uint64_t i = 0; i < pages; i++) ws[i].VirtualAddress = (void *)(r[k].addr + (i << 12));
-            if (QueryWorkingSetEx(GetCurrentProcess(), ws, (DWORD)(sizeof *ws * pages))) {
+            if (r[k].kind == MR_HEAPFILE) {              // no list of what was written: all that was touched and is not zero
+                // (Reading the rest too brought all of each 8 MB region into RAM, and gave it space on the disk, at every fork)
+                uint8_t *used = calloc(pages, 1);
+                int known = used && filemem_used(r[k].addr, r[k].size, used) && QueryWorkingSetEx(GetCurrentProcess(), ws, (DWORD)(sizeof *ws * pages));
+                for (uint64_t i = 0; known && i < pages; i++) if (ws[i].VirtualAttributes.Valid && !used[i]) known = 0;
+                for (uint64_t i = 0, same = 0; i < pages; i++) {
+                    const uint64_t *w = (const uint64_t *)(r[k].addr + (i << 12));
+                    MEMORY_BASIC_INFORMATION m;
+                    if (known && !used[i]) continue;
+                    if (i >= same) {                      // the pages from here on that are protected the same way
+                        if (!VirtualQuery(w, &m, sizeof m)) break;
+                        same = ((uint64_t)m.BaseAddress + m.RegionSize - r[k].addr) >> 12;
+                        if (m.Protect == PAGE_NOACCESS) { i = same - 1; continue; }
+                    }
+                    for (int j = 0; j < 512; j++) if (w[j]) { bits[i] = 1; break; }
+                }
+                free(used);
+            } else if (mine) {
+                uint64_t from = rsp - 128 > r[k].addr ? rsp - 128 - r[k].addr : 0;       // with the red zone
+                for (uint64_t i = from >> 12; i < pages; i++) bits[i] = 1;
+            } else if (QueryWorkingSetEx(GetCurrentProcess(), ws, (DWORD)(sizeof *ws * pages))) {
                 for (uint64_t i = 0; i < pages; i++) if (ws[i].VirtualAttributes.Valid) bits[i] = 1;
             } else listed[k] = 0;
             free(ws);
@@ -250,20 +278,21 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     fb->ready_event = (uint64_t)ready;
     fb->ctx = *c;
     fb->stack_lo = xnuwin_stack_lo; fb->stack_hi = xnuwin_stack_hi;
+    fb->teb_lo = teb64()[TEB_STACK_LIMIT]; fb->teb_hi = teb64()[TEB_STACK_BASE];
     fb->tsd_ptr = (uint64_t)b->mac;
     memcpy(fb->tsd, b->mac, sizeof fb->tsd);   // TEB is Windows-shaped here: b->mac holds the macOS slots
     size_t psz;
     void *pr = kern_preg(&psz);
     fb->preg_size = psz < sizeof fb->preg ? psz : sizeof fb->preg;
     fb->nmaps = bsd_export_maps(fb->maps, 2048);
-    fb->nfviews = bsd_fview_export(fb->fviews, 512);   // their handles inheritable until the child has started
+    fb->nfviews = bsd_fview_export(fb->fviews, FORK_FVIEWS);   // their handles inheritable until the child has started
     memcpy(fb->preg, pr, fb->preg_size);
     GetCurrentDirectoryA(sizeof fb->cwd, fb->cwd);
     snprintf(fb->tcwd, sizeof fb->tcwd, "%s", b->tcwd ? b->tcwd : "");
     { extern uint64_t shreg_base(void); fb->shreg_base = shreg_base(); }
     fb->nregions = mem_snapshot(fb->regions, MEM_MAX_REGIONS);
     uint64_t tf = prof_now();
-    frun *runs = dirty_runs(fb->regions, fb->nregions, fb->listed, &fb->nruns);
+    frun *runs = dirty_runs(fb->regions, fb->nregions, c->Rsp, fb->listed, &fb->nruns);
     fb->runs = (uint64_t)runs;
     { LARGE_INTEGER f; QueryPerformanceFrequency(&f);
       VLOG("fork: %llu runs of written pages listed in %llu us\n", (unsigned long long)fb->nruns,
@@ -280,22 +309,21 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     fflush(stdout); fflush(stderr);
     tmark("fork: starting the child");
-    BOOL ok = xnuwin_start(NULL, cmd, 0, NULL, NULL, &si, &pi);
-    tmark("fork: child created");
-    bsd_fview_uninherit();
-    free(cmd);
     int64_t pid = -1;
-    if (ok) {
+    for (fb->tries = FORK_TRIES; fb->tries >= 0; fb->tries--) {
+        if (!xnuwin_start(NULL, cmd, 0, NULL, NULL, &si, &pi)) break;
+        tmark("fork: child created");
         CloseHandle(pi.hThread);
         HANDLE w[2] = { ready, pi.hProcess };
         DWORD r = WaitForMultipleObjects(2, w, FALSE, 60000);
-        if (r == WAIT_OBJECT_0) { pid = pi.dwProcessId / 4; xnuwin_add_child(pi.dwProcessId, pi.hProcess); }
-        else {
-            DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
-            LOG("fork: child did not start (wait %lu, exit 0x%lx)\n", r, code);
-            CloseHandle(pi.hProcess);
-        }
+        if (r == WAIT_OBJECT_0) { pid = pi.dwProcessId / 4; xnuwin_add_child(pi.dwProcessId, pi.hProcess); break; }
+        DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        if (r != WAIT_OBJECT_0 + 1 || code != FORK_AGAIN) { LOG("fork: child did not start (wait %lu, exit 0x%lx)\n", r, code); break; }
+        VLOG("fork: %d regions were taken in the child, another one\n", fb->taken);
     }
+    bsd_fview_uninherit();
+    free(cmd);
     for (int i = 0; i < fb->nfds; i++)           // our inheritable duplicates: the child has its own now
         CloseHandle((HANDLE)fb->fds[i].handle);
     UnmapViewOfFile(fb);
@@ -350,7 +378,9 @@ int64_t xnuwin_wait4(swapblk *b, int64_t pid, int32_t *status, int options, void
 static fork_blob *child_blob;
 static HANDLE parent;
 
-// Called first thing in a fork child: hold the parent's addresses.
+// Called first thing in a fork child: hold the parent's addresses. What Windows itself put into this process before (the
+// blob's view, the heap, the stack) is at random places, now and then in the middle of them: then this child ends, and the
+// parent starts another, which has its own places.
 int fork_child_reserve(uint64_t section) {
     child_blob = MapViewOfFile((HANDLE)section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fork_blob));
     if (!child_blob || child_blob->magic != FORK_MAGIC) return 0;
@@ -359,7 +389,12 @@ int fork_child_reserve(uint64_t section) {
     int bad = 0;
     for (int i = 0; i < child_blob->nregions; i++) {
         mregion *r = &child_blob->regions[i];
+        if ((r->kind == MR_STACKFILE || r->kind == MR_HEAPFILE) && filemem_fork(r->addr, r->size)) continue;
         if (!VirtualAlloc((void *)r->addr, r->size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS)) bad++;
+    }
+    if (bad && child_blob->tries) {
+        child_blob->taken = bad;
+        TerminateProcess(GetCurrentProcess(), FORK_AGAIN);
     }
     if (bad) LOG("fork child: %d regions were not free at the parent's addresses\n", bad);
     if ((bad = bsd_fview_import(child_blob->fviews, child_blob->nfviews))) LOG("fork child: %d file views not at the parent's addresses\n", bad);
@@ -409,7 +444,9 @@ static int copy_range(uint64_t addr, uint64_t size, int listed) {
         uint64_t rend = (uint64_t)m.BaseAddress + m.RegionSize;
         if (rend > end) rend = end;
         if (m.State == MEM_COMMIT && !(m.Protect & PAGE_GUARD) && m.Protect != PAGE_NOACCESS) {
-            void *p = VirtualAlloc((void *)addr, rend - addr, MEM_COMMIT, PAGE_READWRITE);
+            MEMORY_BASIC_INFORMATION o;                 // ours: a stack's file part is there already
+            void *p = VirtualQuery((void *)addr, &o, sizeof o) && o.Type == MEM_MAPPED ? (void *)addr
+                      : VirtualAlloc((void *)addr, rend - addr, MEM_COMMIT, PAGE_READWRITE);
             if (!p || !copy_part(addr, rend, listed)) {
                 LOG("fork child: cannot copy 0x%llx..0x%llx (%s, error %lu, protect 0x%lx)\n", (unsigned long long)addr,
                     (unsigned long long)rend, p ? "read" : "commit", GetLastError(), m.Protect);
@@ -526,8 +563,10 @@ void fork_child_finish(swapblk *b) {
     CloseHandle((HANDLE)fb->ready_event);
     // fiber-style stack switch, then no Windows calls until we are in macOS code
     uint64_t *t = teb64();
-    t[TEB_STACK_BASE] = fb->stack_hi;
-    t[TEB_STACK_LIMIT] = fb->stack_lo;
+    // (The main stack's, on another thread's stack: a function of Windows with a large frame touches each page from the
+    // limit down to its own (__chkstk), and with the main stack further up the child died there, at its exit as a rule)
+    t[TEB_STACK_BASE] = fb->teb_hi;
+    t[TEB_STACK_LIMIT] = fb->teb_lo;
     swap_to_mac(b);
     xnuwin_resume_mac(&g);
 }

@@ -4,7 +4,7 @@ import ctypes, os, struct, sys
 src, new, out = sys.argv[1:4]
 BINS = '''xnuwin.exe xnuwin-server.exe xnuwin-display.exe xnuwin-setup.exe xnuwin-prep.exe xnuwin-decmpd rawpatch svcping xnuwin-winlist xnuwin-dnssd
  xnuwin-mds xnuwin-session XnuwinHID.plugin/Contents/Info.plist XnuwinHID.plugin/Contents/MacOS/XnuwinHID XnuwinSound.driver/Contents/Info.plist
- XnuwinSound.driver/Contents/MacOS/XnuwinSound XnuwinGL.dylib'''.split()
+ XnuwinSound.driver/Contents/MacOS/XnuwinSound XnuwinGL.dylib MacApps.exe'''.split()
 FILES = ['LICENSE', 'helper/com.xnuwin.dnssd.plist'] + ['session/' + s for s in ('lean.sh', 'configd-nonet.sh', 'login-permit.sh', 'desktop.sh', 'desktop-agents.sh', 'modes.rb', 'wallpaper.plist')]
 raw, names = b'', []
 for name, places in [('out/' + b, (new, src + '/out')) for b in BINS] + [(f, (src,)) for f in FILES]:
