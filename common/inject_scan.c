@@ -66,6 +66,17 @@ int inject_match_blend(const uint8_t *p, uint64_t avail) {
     for (int i = 12; i < 64; i++) if (!memcmp(p + i, "\x4C\x8D\x05", 3) && !memcmp(p + i + 7, "\x49\x8B\x04\xC0", 4)) return i;
     return 0;
 }
+// The same renderer picks the texture function (CA::OGL::SW::scanline): movzbl %al,%eax; decl %eax; cmpl $0x37,%eax; movq -0xc0(%rbp),%rdi;
+// ja default; leaq table(%rip),%rcx; movslq (%rcx,%rax,4),%rax; addq %rcx,%rax; jmpq *%rax. The frame's places in it tell this version from others.
+int inject_match_cmatrix(const uint8_t *p, uint64_t avail) {
+    return avail >= 37 && !memcmp(p, "\x0F\xB6\xC0\xFF\xC8\x83\xF8\x37\x48\x8B\xBD\x40\xFF\xFF\xFF\x0F\x87", 17) &&
+           !memcmp(p + 21, "\x48\x8D\x0D", 3) && !memcmp(p + 28, "\x48\x63\x04\x81\x48\x01\xC8\xFF\xE0", 9) ? 21 : 0;
+}
+// and CA::OGL::SWContext::function_uniform, that keeps a matrix of 4 x 5 for 0x15 and 0x19 alone: cmpl $0x15,%eax; je +5; cmpl $0x19,%eax; jne end;
+// xorq $4,%rdx; xorq $5,%rcx (4 x 5 is looked at next, so 0x15 to 0x19 may all come in)
+int inject_match_cmuniform(const uint8_t *p, uint64_t avail) {
+    return avail >= 18 && p[0] == 0x83 && !memcmp(p, "\x83\xF8\x15\x74\x05\x83\xF8\x19\x75", 9) && !memcmp(p + 10, "\x48\x83\xF2\x04\x48\x83\xF1\x05", 8) ? 10 : 0;
+}
 int inject_match_blitbuf(const uint8_t *p, uint64_t avail) {
     static const uint8_t pat[13] = { 0xB8, 0x00, 0x40, 0x00, 0x00, 0x48, 0x29, 0xD0, 0x31, 0xD2, 0x48, 0xF7, 0xF1 };
     return avail >= 13 && p[0] == 0xB8 && !memcmp(p, pat, 13) ? 13 : 0;
@@ -87,7 +98,7 @@ int inject_match_tsdclear(const uint8_t *p) {
 // one __text section: s = its bytes, at file offset foff
 static int scan_text(const uint8_t *s, uint64_t size, uint64_t foff, inject_site *out, int max, int n) {
     uint32_t imm;
-    static const uint8_t first[256] = { [0xB8] = 1, [0x49] = 1, [0x65] = 1, [0x41] = 1, [0x0F] = 1 };   // what the patterns below start with
+    static const uint8_t first[256] = { [0xB8] = 1, [0x49] = 1, [0x65] = 1, [0x41] = 1, [0x0F] = 1, [0x83] = 1 };   // what the patterns below start with
     for (uint64_t i = 0; i + 10 <= size; i++) {
         const uint8_t *p = s + i;
         int l;
@@ -96,6 +107,8 @@ static int scan_text(const uint8_t *s, uint64_t size, uint64_t foff, inject_site
         else if (i + 7 <= size && inject_match_syscall7(p, &imm)) { ADD(foff + i, SITE_SYSCALL7, 7); i += 6; }
         else if (i + 9 <= size && inject_match_gsneg(p)) { ADD(foff + i, SITE_GSNEG, 9); i += 8; }
         else if ((l = inject_match_blend(p, size - i))) ADD(foff + i + (uint64_t)l, SITE_BLEND, 11);
+        else if ((l = inject_match_cmatrix(p, size - i))) ADD(foff + i + (uint64_t)l, SITE_CMATRIX, 7);
+        else if ((l = inject_match_cmuniform(p, size - i))) ADD(foff + i, SITE_CMATRIX, (uint32_t)l);
         else if ((l = inject_match_blitbuf(p, size - i))) { ADD(foff + i, SITE_BLITBUF, (uint32_t)l); i += (uint64_t)l - 1; }
         else if ((l = inject_match_sidt(p, size - i))) { ADD(foff + i, SITE_SIDT, (uint32_t)l); i += (uint64_t)l - 1; }
     }

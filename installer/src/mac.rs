@@ -183,7 +183,6 @@ impl Mac {
         server.env("XNUWIN_SCROLL", if scrolls_like_windows(&self.dir) { "windows" } else { "mac" });
         server.arg("--root").arg(&root)
             .env("XNUWIN_ROOT", &root).env("XNUWIN_DISPLAY_BEHIND", "1").env("XNUWIN_DISPLAY_ICON", self.dir.join("Mac.exe")).spawn().map_err(|e| format!("The Mac's server could not start: {e}"))?;
-        if app.is_none() { nap(2000); }
         step(0.05, "Preparing Apple's libraries");
         self.done(false, "first", &["/usr/bin/true"], 300);        // waits while the server prepares the shared cache
         if cancelled() { return Err("cancelled".into()); }
@@ -191,15 +190,14 @@ impl Mac {
         self.run(true, "launchd", &["--pid", "1", "/sbin/launchd"]).env("XNUWIN_SPAWN_STDERR", &spawn).spawn().map_err(|e| format!("macOS could not start: {e}"))?;
         let ping = out.join("svcping"); let ping = ping.to_string_lossy();
         let mut up = false;
-        for i in 0..if app.is_some() { 400 } else { 120 } {
-            nap(if app.is_some() { 300 } else { 1000 }); if cancelled() { return Err("cancelled".into()); }
-            step(0.2 + 0.3 * (i as f64 / 60.0).min(1.0), "Starting macOS");
+        for i in 0..400 {
+            nap(300); if cancelled() { return Err("cancelled".into()); }
+            step(0.2 + 0.3 * (i as f64 / 180.0).min(1.0), "Starting macOS");
             let o = self.run(true, "ping", &[&ping, "com.apple.windowserver", "0", "2000"]).stdout(Stdio::null()).stderr(Stdio::piped()).output();   // it answers on stderr
             if o.is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains(": reply")) { up = true; break; }
             if !self.runs() { break; }
         }
         if !up { return Err(format!("macOS did not come up. What it said is in {}.", logs.display())); }
-        if app.is_none() { nap(3000); }
         // the first start: the system keychain, as Apple's installer makes it; trustd gave up waiting for it, so that one again
         let chain = root.join(r"Library\Keychains\System.keychain");
         if !chain.exists() {
@@ -217,17 +215,18 @@ impl Mac {
         // Finder opens no window by itself: asked for one, as a click in the Dock would (it answers once it has started up)
         let bare = std::cell::Cell::new(None::<std::time::Instant>);        // an app that has only menus, no window: there too, after a while
         let window = || if app.is_some() { !self.app_windows().is_empty() || { if self.bare().is_none() { bare.set(None); false } else { if bare.get().is_none() { bare.set(Some(std::time::Instant::now())); } bare.get().unwrap().elapsed().as_secs() >= 8 } } } else { std::fs::read(&list).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim_end().ends_with(" Finder"))) };
-        let mut ask: Option<std::process::Child> = None;
+        let mut ask: Option<std::process::Child> = None; let mut asked = None::<std::time::Instant>;
+        let finder = || std::fs::read(self.logs().join("session.log")).is_ok_and(|t| String::from_utf8_lossy(&t).contains("session: Finder is pid "));       // the login has started it
         let server = || running(&out).into_iter().find(|p| p.1.starts_with("WindowServer")).map(|p| p.0);
-        let (ws, t) = (server(), std::time::Instant::now()); let mut there = false; let mut full = 0; let mut dead = 0;
+        let (ws, t) = (server(), std::time::Instant::now()); let mut there = false; let mut full = None::<std::time::Instant>; let mut ended = false; let mut dead = 0;
         for i in 0.. {
             if window() { there = true; break; }
             let s = t.elapsed().as_secs(); if s > if first { 2400 } else { 600 } { break; }
-            nap(if app.is_some() { 200 } else { 1000 }); if cancelled() { return Err("cancelled".into()); }
+            nap(200); if cancelled() { return Err("cancelled".into()); }
             if !self.runs() { return Err("The Mac stopped while it started.".into()); }
-            full = if low_memory(50) { full + 1 } else { 0 };                                  // nothing left for 30 s: it would hang for good
-            let ended = server() != ws;
-            if full >= 30 || (ended && full > 0) {
+            full = if low_memory(50) { full.or(Some(std::time::Instant::now())) } else { None };                                  // nothing left for 30 s: it would hang for good
+            if i % 5 == 4 { ended = server() != ws; }                  // (Windows takes long to list its programs)
+            if full.is_some_and(|t| ended || t.elapsed().as_secs() >= 30) {
                 log("Windows ran out of memory during the start"); self.stop();
                 return Err("Windows ran out of memory while the Mac started. Close other programs and start it again. If that does not help: let Windows choose the size of its page file, and keep 20 GB free on that drive.".into());
             }
@@ -240,7 +239,8 @@ impl Mac {
             if let Some(a) = app { step(0.6 + 0.38 * (1.0 - (-(s as f64) / if first { 60.0 } else { 8.0 }).exp()), &format!("Opening {}", a.name)); }
             else if first { step(0.6 + 0.38 * (1.0 - (-(s as f64) / 200.0).exp()), if s > 40 { "macOS lists all its apps, only this first time" } else { "Opening the desktop" }); }
             else { step(0.6 + 0.3 * (s as f64 / 60.0).min(1.0), "Opening the desktop"); }
-            if app.is_none() && i % 10 == 9 && ask.as_mut().is_none_or(|a| !matches!(a.try_wait(), Ok(None))) {
+            if app.is_none() && asked.is_none_or(|t| t.elapsed().as_secs() >= 5) && finder() && ask.as_mut().is_none_or(|a| !matches!(a.try_wait(), Ok(None))) {
+                asked = Some(std::time::Instant::now());
                 ask = self.run(false, "reopen", &["/usr/bin/osascript", "-e", "tell application \"Finder\" to reopen", "-e", "tell application \"Finder\" to activate"]).spawn().ok();
             }
         }

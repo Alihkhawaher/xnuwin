@@ -47,8 +47,9 @@ void inject_init(const char *root) {
             else if (!strcmp(t, "sidt")) kinds |= 1u << SITE_SIDT;
             else if (!strcmp(t, "blit")) kinds |= 1u << SITE_BLITBUF;
             else if (!strcmp(t, "blend")) kinds |= 1u << SITE_BLEND;
+            else if (!strcmp(t, "matrix")) kinds |= 1u << SITE_CMATRIX;
             else if (!strcmp(t, "tsd")) kinds |= 1u << SITE_TSD | 1u << SITE_TSDCLEAR;
-            else if (strcmp(t, "none")) LOG("XNUWIN_INJECT: unknown kind \"%s\" (all, none, syscall, gs, sidt, tsd, blit, blend)\n", t);
+            else if (strcmp(t, "none")) LOG("XNUWIN_INJECT: unknown kind \"%s\" (all, none, syscall, gs, sidt, tsd, blit, blend, matrix)\n", t);
         }
     }
     snprintf(root_dir, sizeof root_dir, "%s", root);
@@ -300,6 +301,44 @@ static int apply_blend(unsigned char *q, int ti) {
     return 1;
 }
 
+// ---- colorMatrix on premultiplied values ---------------------------------------------------
+// Core Animation has two functions for its colorMatrix filter: 0x15 divides a pixel by its alpha first, 0x16 (the filter's inputPremultipliedValues)
+// takes it as it is. The software renderer has only 0x15, and leaves the picture as it was for 0x16. The desktop's widgets, faded, say with
+// it how much of each pixel is seen: its luminance. The clock's face, a dark grey with 80 % alpha, came out nearly white under white numbers.
+// m: what each of red, green, blue, alpha gives to each of them (4 x 4 floats), then what is added. Runs in macOS's code, as the one above.
+static __attribute__((sysv_abi, target("sse4.1"), optimize("no-stack-protector"))) void
+matrix_premultiplied(uint32_t *out, const uint32_t *src, uint64_t n, const float *m) {
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t s = src[i];
+        if (!(s >> 24)) { out[i] = 0; continue; }
+        float r = (float)(s >> 16 & 255), g = (float)(s >> 8 & 255), b = (float)(s & 255), a = (float)(s >> 24), c[4];
+        for (int k = 0; k < 4; k++) c[k] = m[k] * r + m[4 + k] * g + m[8 + k] * b + m[12 + k] * a + m[16 + k] * a;
+        float al = c[3] > 0 ? c[3] < 255.0f ? c[3] : 255.0f : 0;
+        for (int k = 0; k < 3; k++) c[k] = c[k] > 0 ? c[k] < al ? c[k] : al : 0;             // no colour above its alpha
+        out[i] = (uint32_t)(al + 0.5f) << 24 | (uint32_t)(c[0] + 0.5f) << 16 | (uint32_t)(c[1] + 0.5f) << 8 | (uint32_t)(c[2] + 0.5f);
+    }
+}
+// leaq table(%rip),%rcx -> call a thunk that gives the table's address; for function 0x16 (%eax is one less) it runs ours and goes on behind the table's jump
+// and where the matrix is kept for the drawing: for 0x16 too (nop2; subl $0x15,%eax; cmpl $4,%eax; ja end, the jump's distance stays)
+static int apply_cmatrix(unsigned char *q, uint32_t len, int ti) {
+    if (len == 10) return inject_match_cmuniform(q, 18) ? memcpy(q, "\x66\x90\x83\xE8\x15\x83\xF8\x04\x77", 9), 1 : 0;
+    if (!inject_match_cmatrix(q - 21, 37)) return 0;
+    unsigned char *t = tramp_alloc(ti, 72), *p = t;
+    if (!t) return 0;
+    int32_t disp, out;
+    memcpy(&disp, q + 3, 4); memcpy(&out, q - 4, 4);                         // the table, and where "ja default" goes
+    uint64_t table = (uint64_t)q + 7 + (int64_t)disp, after = (uint64_t)q + (int64_t)out, ours = (uint64_t)(void *)matrix_premultiplied;
+    memcpy(p, "\x83\xF8\x15\x74\x0B", 5); p += 5;                           // cmp $0x15,%eax; je +11
+    memcpy(p, "\x48\xB9", 2); memcpy(p + 2, &table, 8); p += 10; *p++ = 0xC3;   // movabs table,%rcx; ret
+    memcpy(p, "\x48\x83\xC4\x08", 4); p += 4;                                // add $8,%rsp (it does not return)
+    memcpy(p, "\x48\x8B\xB5\x50\xFF\xFF\xFF\x48\x8B\x95\x48\xFF\xFF\xFF\x48\x8B\x8D\xB0\xFE\xFF\xFF", 21); p += 21;   // mov -0xb0(%rbp),%rsi; mov -0xb8(%rbp),%rdx; mov -0x150(%rbp),%rcx: as for 0x15 (%rdi is there)
+    memcpy(p, "\x48\xB8", 2); memcpy(p + 2, &ours, 8); memcpy(p + 10, "\xFF\xD0", 2); p += 12;      // movabs ours,%rax; call *%rax
+    memcpy(p, "\x48\xB8", 2); memcpy(p + 2, &after, 8); memcpy(p + 10, "\xFF\xE0", 2); p += 12;     // movabs after,%rax; jmp *%rax
+    int32_t rel = (int32_t)(t - (q + 5));
+    q[0] = 0xE8; memcpy(q + 1, &rel, 4); q[5] = 0x66; q[6] = 0x90;           // nop2
+    return 1;
+}
+
 // ---- a big file outside the index ------------------------------------------------------
 // Scanned once, not in every process: clang is 265 MB, and each start of it read and scanned them all (1.1 s). A new
 // kind of site needs a new INJECT_FILE_MAGIC. XNUWIN_SCAN_CACHE=0: not used.
@@ -420,9 +459,9 @@ int is_window_server(void) {
     return ws;
 }
 // The sites inside [file_off, file_off + len) of a file, whose bytes there are at p
-int inject_wants(uint32_t kind) {                          // SITE_BLITBUF, SITE_BLEND: the window server alone (a changed piece of code is a private copy)
+int inject_wants(uint32_t kind) {                          // SITE_BLITBUF, SITE_BLEND, SITE_CMATRIX: the window server alone (a changed piece of code is a private copy)
     int ws = is_window_server();
-    return (kinds & (1u << kind)) && ((kind != SITE_BLITBUF && kind != SITE_BLEND) || ws);
+    return (kinds & (1u << kind)) && ((kind != SITE_BLITBUF && kind != SITE_BLEND && kind != SITE_CMATRIX) || ws);
 }
 // more: how much of the file is readable at p, len or beyond it (a site is recognised by what follows it, too)
 void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len, uint64_t more) {
@@ -444,7 +483,7 @@ void inject_apply(const char *name, const char *from, const inject_site *sites, 
         int ok = s->kind == SITE_SYSCALL10 ? apply_syscall10(q, ti) : s->kind == SITE_SYSCALL7 ? apply_syscall7(q, ti) :
                  s->kind == SITE_GSNEG ? apply_gsneg(q) : s->kind == SITE_SIDT ? apply_sidt(q, s->len, avail) :
                  s->kind == SITE_TSD ? apply_tsd(q, ti) : s->kind == SITE_TSDCLEAR ? apply_tsdclear(q, ti) :
-                 s->kind == SITE_BLEND ? apply_blend(q, ti) :
+                 s->kind == SITE_BLEND ? apply_blend(q, ti) : s->kind == SITE_CMATRIX ? apply_cmatrix(q, s->len, ti) :
                  s->kind == SITE_BLITBUF && inject_match_blitbuf(q, avail) ? (q[2] = 0x00, q[4] = 0x04, 1) : 0;
         if (ok) done[s->kind]++; else bad++;
     }

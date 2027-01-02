@@ -147,9 +147,10 @@ static void place_window(void) {                            // the picture's siz
     }
     SetWindowPos(wnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
+static int held;                                            // the user has the window by its edge, its title or its menu (wndproc)
 static void view_resize(void) {                             // the window has another size: so have the back buffers, and soon macOS's screen
     RECT cr; GetClientRect(wnd, &cr);
-    if (hdr->follow && swap && !IsIconic(wnd) && cr.right > 0 && cr.bottom > 0) { hdr->want_w = (uint32_t)cr.right; hdr->want_h = (uint32_t)cr.bottom; }
+    if (hdr->follow && swap && !held && !IsIconic(wnd) && cr.right > 0 && cr.bottom > 0) { hdr->want_w = (uint32_t)cr.right; hdr->want_h = (uint32_t)cr.bottom; }
     uint32_t w, h; view_size(&w, &h);
     if (w == view_w && h == view_h) {
         if (view_x > cur_w - w) view_x = cur_w - w;         // the framebuffer got smaller
@@ -388,9 +389,29 @@ static void note_tick(void) {                               // each picture: the
     InvalidateRect(note, NULL, FALSE);
 }
 
+// While the window is held, Windows keeps this thread in a loop of its own (DefWindowProc): no main loop, no pictures, and no vblank for macOS, whose animations stood
+// still too. So the pictures come from a timer then. macOS hears of the new size when it is let go: a new mode for every step would be far more work than it shows.
+static void one_picture(void) { view_resize(); note_tick(); WaitForSingleObjectEx(frame_wait, 1000, TRUE); frame(NULL); }
+static void hold(HWND h, int on) {
+    static ULONGLONG t0, v0;
+    if (on == held || !swap) return;
+    held = on;
+    if (on) { t0 = GetTickCount64(); v0 = (ULONGLONG)hdr->vblank; SetTimer(h, 1, USER_TIMER_MINIMUM, NULL); return; }
+    KillTimer(h, 1);
+    fprintf(stderr, "xnuwin-display: %llu pictures in %llu ms while the window was held\n", (ULONGLONG)hdr->vblank - v0, GetTickCount64() - t0);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     int32_t x, y;
     switch (m) {
+    case WM_ENTERSIZEMOVE: case WM_ENTERMENULOOP: hold(h, 1); break;
+    case WM_EXITSIZEMOVE: case WM_EXITMENULOOP: hold(h, 0); break;
+    case WM_TIMER: {
+        static int busy;
+        if (wp != 1 || !held || busy || hdr->mode_gen != cur_gen) return 0;      // (a mode that changes right now: the main loop takes it)
+        busy = 1; one_picture(); busy = 0;
+        return 0;
+    }
     case WM_CLOSE: quit = 1; return 0;
     case WM_GETMINMAXINFO: if (cur_w && !hdr->follow) {                      // no larger than the picture: nothing to stretch it for
         MINMAXINFO *mm = (MINMAXINFO *)lp; int w, h1;
@@ -542,9 +563,7 @@ int main(int argc, char **argv) {
             InterlockedIncrement64((LONG64 *)&hdr->vblank);
             seamless_tick();
         } else {
-            view_resize(); note_tick();
-            WaitForSingleObjectEx(frame_wait, 1000, TRUE);
-            frame(NULL);
+            one_picture();
         }
         n++;
         if (test && modeswitch && n == frames / 2 && !pattern_switch) pattern_switch = 1;

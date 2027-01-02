@@ -78,7 +78,6 @@ the new app is chosen in the list. The desktop is not needed.
 - Finder's search finds names, kinds, dates, sizes, tags and the text of plain-text files, not text in PDF or Word files.
 - No Bluetooth of its own: Windows keeps the adapter.
 - Moving wallpapers (Sequoia too) leave a white desktop. Pictures, colours and Sonoma work.
-- The picture stands still while you drag the window's edge.
 - `git`, `clang` and Swift are only Apple's placeholders until Xcode is added. Xcode 16.4 builds and runs Mac apps here; its debugger does not work, and neither do the iPhone and Watch simulators.
 - An app or one of Apple's helpers may crash. `nslookup` hangs.
 - OpenGL was only tried with an NVIDIA card (RTX 3060). Metal is xnuwin's own separate download; we did not test it with this build.

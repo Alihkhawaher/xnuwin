@@ -45,7 +45,7 @@ Works with `.dmg`, `.zip`, `.xip` and `.app`. Packages (`.pkg`) do not work this
 - **Finder:** search, Recents, tags, the Trash, undo and quick previews.
 - **Sound and recording,** through the PC's own speakers and microphone.
 - **3D on the graphics card:** programs that use OpenGL (2.1 and 4.1) draw on the PC's own card, fast enough for a 3D game.
-- **Video:** QuickTime Player shows films smoothly. Video in Safari plays with sound, but is slow on pages with blurred glass effects, such as YouTube's.
+- **Video:** QuickTime Player shows films smoothly. YouTube plays smoothly in Safari, with sound.
 - **The internet,** through the PC's own connection.
 - **Terminal:** zsh and the everyday tools, such as `top`, `ps` and `lsof`. Programs can be paused and continued.
 - **Single apps, too:** each Mac window can be a Windows window of its own, opened from [the app drawer](#two-ways-to-use-it).
@@ -67,18 +67,19 @@ Measured on a Xeon E5-2699 v3 from 2014 with 128 GB of memory, an NVIDIA RTX 306
 
 | What | Result |
 |---|---|
-| Start, until the desktop is there | 40 to 50 seconds |
+| Start, until the desktop is there | 23 to 25 seconds; 33 with the PC busy |
 | The 3D game | 59 to 60 pictures a second |
-| YouTube in Safari | 1 to 3 pictures a second: its page now has blurred glass effects, which are computed on the processor |
+| YouTube in Safari | 0.4 % of the pictures lost at 480p (30 a second), 1.5 % at 1080p (60 a second), by YouTube's own count |
 | A 720p film in QuickTime Player | 28 to 30 of 30 pictures a second |
 | Processor, with nothing to do | less than one of 36 threads |
+| On a clean Windows with 8 GB, no graphics card | installed in 10.5 minutes; in use, Windows included: 3.6 GB when the desktop is there, 5.0 GB a minute and a half later, 6.4 GB with TextEdit and Safari. A single app (Calculator): 2.5 GB |
 | Memory, in a clean Windows with 12 GB | 3.6 GB in use with the desktop open, Windows itself included (5.6 GB right after the installation). Safari and Calculator as single apps: 4.1 GB |
 
 ## What does not work yet
 
 - No Bluetooth of its own: Windows keeps the adapter.
 - Finder's search does not look inside PDF and Word files.
-- Video on YouTube is slow, see the numbers above.
+- Glass effects (widgets, the Dock, some web pages) are plain grey: macOS draws them so without a graphics card of its own.
 - An app, or one of Apple's small helper programs, may still crash.
 - Xcode 16.4 built and ran Mac apps in our tests, in one Mac that had been in use for a while. Its debugger does not work. The iPhone and Watch simulators do not work in this download yet.
 - It was tested on one PC with one graphics card, and in a clean Windows without one. On yours, something else may fail.

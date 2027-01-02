@@ -18,8 +18,9 @@ enum {
     SITE_TSDCLEAR  = 6,    // _pthread_tsd_cleanup's movq $0,disp(base,index,8) -> call a thunk that also clears the %gs slot
     SITE_BLITBUF   = 7,    // the window server's software drawing: its buffer of 16 KB -> 64 MB (see inject_match_blitbuf)
     SITE_BLEND     = 8,    // its table of blend functions: vibrantColorMatrix gets one of ours (Finder's sidebar icons; see inject_match_blend)
+    SITE_CMATRIX   = 9,    // its table of texture functions: colorMatrix on premultiplied values gets ours (the widgets' faded look; see inject_match_cmatrix)
 };
-#define SITE_KINDS 9
+#define SITE_KINDS 10
 
 typedef struct {
     uint64_t off;          // file offset (from the start of the file, not the slice)
@@ -49,6 +50,8 @@ int inject_match_tsdclear(const uint8_t *p);                 // movq $0, disp32(
 
 int inject_match_blitbuf(const uint8_t *p, uint64_t avail);  // returns the site's length (13), or 0
 int inject_match_blend(const uint8_t *p, uint64_t avail);    // returns the distance to the table's lea + mov (11 bytes), or 0
+int inject_match_cmatrix(const uint8_t *p, uint64_t avail);  // returns the distance to the table's lea (7 bytes), or 0
+int inject_match_cmuniform(const uint8_t *p, uint64_t avail);   // the same kind, in the function that keeps the matrix: 10 bytes, or 0
 
 // ---- the index file: <root>\.xnuwin\inject.idx, written by xnuwin-prep ----------------
 // header, then nfiles entries, then the sites, then the paths (NUL-terminated)
@@ -56,7 +59,7 @@ int inject_match_blend(const uint8_t *p, uint64_t avail);    // returns the dist
 typedef struct { char magic[8]; uint32_t nfiles, nsites; uint64_t sites_off, paths_off; } inject_idx_header;
 // ---- a shared cache's index: <root>\.xnuwin\inject-cache-<uuid>.idx, written on first use ----
 // header, then nfiles u32 counts (sites per cache file, in dyld's order), then the sites
-#define INJECT_CACHE_MAGIC "XNWCAC05"
+#define INJECT_CACHE_MAGIC "XNWCAC06"
 typedef struct { char magic[8]; uint8_t uuid[16]; uint32_t nfiles, nsites; } inject_cache_header;
 // ---- one big file's sites: <root>\.xnuwin\inject-files\<hash of its macOS path>.idx, written when it is first scanned ----
 // header, then the sites. size, mtime, ctime: the file as it was scanned; head: its image's first bytes (LC_UUID is there)
